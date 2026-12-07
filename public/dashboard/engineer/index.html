@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Engineer Portal | Service Desk Hub</title>
+<link rel="stylesheet" href="../shared/tokens.css">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;600;700;800&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+:root{--primary:#0D9488;--primary-dark:#0B7A70;--bg:#F1F4F9;--text:#1E293B;--muted:#64748B;--border:#E3E8F0}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:'Vazirmatn','Inter',sans-serif;min-height:100vh}
+button{font:inherit}
+.topbar{height:68px;background:#fff;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;padding:0 28px;position:sticky;top:0;z-index:10}
+.topbar-right,.topbar-left{display:flex;align-items:center;gap:14px}
+.home-btn{width:40px;height:40px;border:1px solid var(--border);border-radius:11px;background:#fff;color:var(--text);display:grid;place-items:center;cursor:pointer;text-decoration:none;transition:.2s}
+.home-btn:hover{background:#F0FDFA;border-color:var(--primary);color:var(--primary)}
+.home-btn svg{width:19px;height:19px}
+.brand{font-size:15px;font-weight:800;letter-spacing:-.2px}
+.brand span{color:var(--primary)}
+.profile-wrap{position:relative}
+.profile-trigger{display:flex;align-items:center;gap:10px;padding:5px 9px 5px 5px;border:1px solid transparent;border-radius:13px;background:transparent;cursor:pointer;transition:.2s}
+.profile-trigger:hover,.profile-trigger[aria-expanded="true"]{background:#F8FAFC;border-color:var(--border)}
+.profile-name{font-size:13px;font-weight:700;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.avatar{width:40px;height:40px;border-radius:50%;display:grid;place-items:center;background:linear-gradient(145deg,#20D6C3,#079B91);border:2px solid #CCFBF1;color:#fff;font-size:14px;font-weight:800;text-transform:uppercase}
+.chevron{width:15px;height:15px;color:var(--muted);transition:transform .2s}
+.profile-trigger[aria-expanded="true"] .chevron{transform:rotate(180deg)}
+.dropdown{position:absolute;top:calc(100% + 10px);right:0;width:210px;background:#fff;border:1px solid var(--border);border-radius:13px;padding:7px;box-shadow:0 12px 32px rgba(15,23,42,.13);display:none}
+.dropdown.open{display:block;animation:drop .16s ease}
+@keyframes drop{from{opacity:0;transform:translateY(-5px)}to{opacity:1;transform:translateY(0)}}
+.dropdown-user{padding:10px 11px 12px;border-bottom:1px solid var(--border);margin-bottom:6px}
+.dropdown-user strong{display:block;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dropdown-user small{display:block;color:var(--muted);font-size:10px;margin-top:3px}
+.menu-item{width:100%;display:flex;align-items:center;gap:10px;padding:10px 11px;border:0;border-radius:8px;background:transparent;text-align:right;color:var(--text);font-size:12px;cursor:pointer}
+.menu-item:hover{background:#F1F5F9}
+.menu-item svg{width:17px;height:17px;color:var(--muted)}
+.menu-item.logout{color:#DC2626}
+.menu-item.logout svg{color:#DC2626}
+.content{padding:28px;min-height:calc(100vh - 68px)}
+.empty-space{min-height:calc(100vh - 124px);background:#fff;border:1px solid var(--border);border-radius:18px}
+@media(max-width:600px){.topbar{padding:0 14px}.brand{font-size:13px}.profile-name{max-width:105px;font-size:12px}.avatar{width:36px;height:36px}.content{padding:14px}.dropdown{right:auto;left:0}}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-right">
+    <a class="home-btn" href="/dashboard/" title="Home" aria-label="Home">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m3 10 9-7 9 7"/><path d="M5 9v12h14V9M9 21v-7h6v7"/></svg>
+    </a>
+    <div class="brand">Service Desk <span>Portal</span></div>
+  </div>
+
+  <div class="topbar-left">
+    <div class="profile-wrap">
+      <button class="profile-trigger" id="profileTrigger" aria-expanded="false" aria-haspopup="true">
+        <span class="profile-name" id="engineerName">Engineer</span>
+        <span class="avatar" id="engineerAvatar">E</span>
+        <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+      </button>
+      <div class="dropdown" id="profileDropdown">
+        <div class="dropdown-user">
+          <strong id="dropdownName">Engineer</strong>
+          <small>Engineer</small>
+        </div>
+        <button class="menu-item" id="profileSettings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="m19.4 15 .1.1 1.4 1.1-1.4 2.4-1.7-.6a8 8 0 0 1-1.5.9l-.3 1.8h-2.8l-.3-1.8a8 8 0 0 1-1.5-.9l-1.7.6-1.4-2.4 1.4-1.1a7 7 0 0 1 0-1.8l-1.4-1.1 1.4-2.4 1.7.6a8 8 0 0 1 1.5-.9l.3-1.8h2.8l.3 1.8a8 8 0 0 1 1.5.9l1.7-.6 1.4 2.4-1.4 1.1a7 7 0 0 1 0 1.7Z"/></svg>
+          <span>Profile Settings</span>
+        </button>
+        <button class="menu-item logout" id="logoutBtn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 17l5-5-5-5M15 12H3"/><path d="M12 3h6a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-6"/></svg>
+          <span>Log Out</span>
+        </button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="content">
+  <section class="empty-space" aria-label="Engineer Portal workspace"></section>
+</main>
+
+<script>
+const TOKEN_KEY='sdhub_api_token';
+const tokenObj=(()=>{
+  try{
+    const value=JSON.parse(localStorage.getItem(TOKEN_KEY)||'null');
+    if(!value||!value.token||(value.exp&&Date.now()>value.exp))return null;
+    return value;
+  }catch{return null}
+})();
+
+if(!tokenObj){
+  window.location.replace('/dashboard/');
+}else if(tokenObj.role!=='engineer'){
+  window.location.replace('/dashboard/');
+}else{
+  const name=tokenObj.username||'Engineer';
+  const initials=name.trim().split(/\s+/).slice(0,2).map(x=>x[0]).join('').toUpperCase()||'E';
+  document.getElementById('engineerName').textContent=name;
+  document.getElementById('engineerAvatar').textContent=initials;
+  document.getElementById('dropdownName').textContent=name;
+}
+
+const trigger=document.getElementById('profileTrigger');
+const dropdown=document.getElementById('profileDropdown');
+
+trigger.addEventListener('click',()=>{
+  const open=dropdown.classList.toggle('open');
+  trigger.setAttribute('aria-expanded',String(open));
+});
+
+document.addEventListener('click',event=>{
+  if(!event.target.closest('.profile-wrap')){
+    dropdown.classList.remove('open');
+    trigger.setAttribute('aria-expanded','false');
+  }
+});
+
+document.addEventListener('keydown',event=>{
+  if(event.key==='Escape'){
+    dropdown.classList.remove('open');
+    trigger.setAttribute('aria-expanded','false');
+  }
+});
+
+document.getElementById('profileSettings').addEventListener('click',()=>{
+  dropdown.classList.remove('open');
+  trigger.setAttribute('aria-expanded','false');
+  alert('Profile Settings will be available in a future update.');
+});
+
+document.getElementById('logoutBtn').addEventListener('click',()=>{
+  localStorage.removeItem(TOKEN_KEY);
+  window.location.replace('/dashboard/');
+});
+</script>
+</body>
+</html>

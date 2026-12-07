@@ -1,0 +1,2759 @@
+diff --git a/app/auth.py b/app/auth.py
+index 83ff9d8..6d23067 100644
+--- a/app/auth.py
++++ b/app/auth.py
+@@ -7,6 +7,10 @@ import bcrypt
+ from fastapi import Depends, HTTPException, status
+ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+ from jose import jwt, JWTError
++from sqlalchemy.orm import Session
++
++from .db.models import User
++from .db.session import get_db
+ 
+ JWT_SECRET = os.environ["JWT_SECRET"]
+ JWT_ALGORITHM = "HS256"
+@@ -36,18 +40,28 @@ class CurrentUser:
+         self.role = role
+ 
+ 
+-def require_auth(creds: HTTPAuthorizationCredentials = Depends(bearer_scheme)) -> CurrentUser:
++def require_auth(
++    creds: HTTPAuthorizationCredentials = Depends(bearer_scheme),
++    db: Session = Depends(get_db),
++) -> CurrentUser:
+     if creds is None:
+         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Missing token")
+     try:
+         payload = jwt.decode(creds.credentials, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+-        return CurrentUser(id=int(payload["sub"]), username=payload["username"], role=payload["role"])
+-    except JWTError:
++        user_id = int(payload["sub"])
++    except (JWTError, KeyError, ValueError):
+         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired token")
+ 
++    user = db.query(User).filter(User.id == user_id).first()
++    if not user or not user.is_active:
++        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Account is inactive or unavailable")
++
++    return CurrentUser(id=user.id, username=user.username, role=user.role)
++
+ 
+ OPERATIONAL_LEADERSHIP_ROLES = ("admin", "team_leader", "supervisor")
+ 
++
+ def require_role(*allowed_roles: str):
+     """Use as a dependency after require_auth to restrict a route to specific roles:
+     def my_route(user: CurrentUser = Depends(require_auth), _=Depends(require_role("admin","supervisor"))): ...
+diff --git a/app/db/models.py b/app/db/models.py
+index a009d75..85b690f 100644
+--- a/app/db/models.py
++++ b/app/db/models.py
+@@ -18,11 +18,17 @@ class User(Base):
+     password_hash = Column(Text)
+     ad_username = Column(String(120), unique=True)
+     role = Column(String(20), nullable=False, default="agent")
++    phone = Column(String(30))
++    job_title = Column(String(120))
++    avatar_url = Column(Text)
++    presence_status = Column(String(20), nullable=False, default="idle")
++    presence_updated_at = Column(DateTime(timezone=True))
+     is_active = Column(Boolean, nullable=False, default=True)
+     created_at = Column(DateTime(timezone=True), server_default=func.now())
+ 
+     __table_args__ = (
+         CheckConstraint("role IN ('admin','team_leader','supervisor','agent')", name="users_role_check"),
++        CheckConstraint("presence_status IN ('online','idle','busy','away','offline')", name="users_presence_status_check"),
+     )
+ 
+ 
+@@ -234,3 +240,26 @@ class RosterVersion(Base):
+         "User",
+         foreign_keys=[published_by],
+     )
++
++
++
++class EngineerNote(Base):
++    __tablename__ = "engineer_notes"
++
++    id = Column(Integer, primary_key=True)
++    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
++    title = Column(String(200), nullable=False)
++    content = Column(Text)
++    color = Column(String(20), nullable=False, default="indigo")
++    is_completed = Column(Boolean, nullable=False, default=False)
++    created_at = Column(DateTime(timezone=True), server_default=func.now())
++    updated_at = Column(DateTime(timezone=True), server_default=func.now())
++
++    user = relationship("User")
++
++    __table_args__ = (
++        CheckConstraint(
++            "color IN ('indigo','teal','amber','rose','emerald','slate')",
++            name="engineer_notes_color_check",
++        ),
++    )
+diff --git a/app/routers/auth_router.py b/app/routers/auth_router.py
+index 88fea5c..e451a31 100644
+--- a/app/routers/auth_router.py
++++ b/app/routers/auth_router.py
+@@ -22,6 +22,20 @@ class LoginResponse(BaseModel):
+     user: dict
+ 
+ 
++def serialize_auth_user(user: User) -> dict:
++    return {
++        "id": user.id,
++        "username": user.username,
++        "displayName": user.display_name,
++        "role": user.role,
++        "phone": user.phone,
++        "jobTitle": user.job_title,
++        "avatarUrl": user.avatar_url,
++        "presenceStatus": user.presence_status or "idle",
++        "presenceUpdatedAt": user.presence_updated_at.isoformat() if user.presence_updated_at else None,
++    }
++
++
+ @router.post("/login", response_model=LoginResponse)
+ @limiter.limit("10/15minutes")  # slow down brute-force guessing
+ def login(request: Request, body: LoginRequest, db: Session = Depends(get_db)):
+@@ -36,7 +50,7 @@ def login(request: Request, body: LoginRequest, db: Session = Depends(get_db)):
+     token = create_access_token(user.id, user.username, user.role)
+     return LoginResponse(
+         token=token,
+-        user={"id": user.id, "username": user.username, "displayName": user.display_name, "role": user.role},
++        user=serialize_auth_user(user),
+     )
+ 
+ 
+@@ -45,4 +59,4 @@ def me(current: CurrentUser = Depends(require_auth), db: Session = Depends(get_d
+     user = db.query(User).filter(User.id == current.id).first()
+     if not user:
+         raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
+-    return {"id": user.id, "username": user.username, "displayName": user.display_name, "role": user.role}
++    return serialize_auth_user(user)
+diff --git a/app/routers/engineer_router.py b/app/routers/engineer_router.py
+new file mode 100644
+index 0000000..b8839d5
+--- /dev/null
++++ b/app/routers/engineer_router.py
+@@ -0,0 +1,477 @@
++"""Engineer Dashboard API: personal overview (teams & teammates), profile,
++password change (requiring current password), safe avatar upload, presence status,
++and colored personal notes / to-do tasks."""
++import re
++import uuid
++from datetime import datetime, timezone
++from pathlib import Path
++from typing import Optional
++
++from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
++from fastapi.responses import FileResponse
++from pydantic import BaseModel, Field
++from sqlalchemy import func
++from sqlalchemy.orm import Session, joinedload
++
++from ..audit import write_audit
++from ..auth import CurrentUser, hash_password, require_auth, verify_password
++from ..db.models import EngineerNote, Team, TeamAssignment, TeamMember, User
++from ..db.session import get_db
++from ..permissions import require_permission
++
++router = APIRouter(prefix="/api/engineer", tags=["engineer"])
++
++VALID_PRESENCE = ("online", "idle", "busy", "away", "offline")
++VALID_NOTE_COLORS = ("indigo", "teal", "amber", "rose", "emerald", "slate")
++PHONE_RE = re.compile(r"^[0-9+\-\s()]{5,30}$")
++SAFE_AVATAR_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]+\.(png|jpg|webp)$")
++MAX_AVATAR_BYTES = 2 * 1024 * 1024  # 2 MB
++AVATAR_DIR = Path(__file__).resolve().parent.parent.parent / "uploads" / "avatars"
++
++
++def _detect_image_ext(data: bytes) -> Optional[str]:
++    if data.startswith(b"\x89PNG\r\n\x1a\n"):
++        return "png"
++    if data.startswith(b"\xff\xd8\xff"):
++        return "jpg"
++    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
++        return "webp"
++    return None
++
++
++def _remove_local_avatar(avatar_url: Optional[str]) -> None:
++    if not avatar_url:
++        return
++    prefix = "/api/engineer/avatar/"
++    if not avatar_url.startswith(prefix):
++        return
++    filename = avatar_url[len(prefix):]
++    if not SAFE_AVATAR_NAME_RE.fullmatch(filename):
++        return
++    base = AVATAR_DIR.resolve()
++    target = (base / filename).resolve()
++    if target.is_relative_to(base) and target.is_file():
++        target.unlink(missing_ok=True)
++
++
++def _serialize_profile(user: User) -> dict:
++    return {
++        "id": user.id,
++        "username": user.username,
++        "displayName": user.display_name,
++        "role": user.role,
++        "jobTitle": user.job_title,
++        "phone": user.phone,
++        "avatarUrl": user.avatar_url,
++        "presenceStatus": user.presence_status or "idle",
++        "presenceUpdatedAt": user.presence_updated_at.isoformat() if user.presence_updated_at else None,
++        "isActive": user.is_active,
++        "createdAt": user.created_at.isoformat() if user.created_at else None,
++    }
++
++
++def _serialize_note(note: EngineerNote) -> dict:
++    return {
++        "id": note.id,
++        "title": note.title,
++        "content": note.content or "",
++        "color": note.color,
++        "isCompleted": note.is_completed,
++        "createdAt": note.created_at.isoformat() if note.created_at else None,
++        "updatedAt": note.updated_at.isoformat() if note.updated_at else None,
++    }
++
++
++def _load_user_or_404(db: Session, user_id: int) -> User:
++    user = db.query(User).filter(User.id == user_id).first()
++    if not user:
++        raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
++    return user
++
++
++# ---------- Overview (Profile + Teams + Teammates + Note Stats) ----------
++@router.get("/overview")
++def get_overview(
++    db: Session = Depends(get_db),
++    current: CurrentUser = Depends(require_permission("engineer.view")),
++):
++    user = _load_user_or_404(db, current.id)
++    member = db.query(TeamMember).filter(TeamMember.user_id == user.id).first()
++
++    teams_payload = []
++    if member:
++        my_teams = (
++            db.query(Team)
++            .options(joinedload(Team.supervisor))
++            .join(TeamAssignment, TeamAssignment.team_id == Team.id)
++            .filter(
++                TeamAssignment.team_member_id == member.id,
++                Team.is_active.is_(True),
++            )
++            .order_by(Team.name)
++            .all()
++        )
++        team_ids = [t.id for t in my_teams]
++        assignments_by_team: dict[int, list[tuple[TeamAssignment, TeamMember]]] = {tid: [] for tid in team_ids}
++        if team_ids:
++            rows = (
++                db.query(TeamAssignment, TeamMember)
++                .join(TeamMember, TeamMember.id == TeamAssignment.team_member_id)
++                .options(joinedload(TeamMember.user))
++                .filter(
++                    TeamAssignment.team_id.in_(team_ids),
++                    TeamMember.is_active.is_(True),
++                )
++                .order_by(TeamMember.full_name)
++                .all()
++            )
++            for assign, tm in rows:
++                assignments_by_team.setdefault(assign.team_id, []).append((assign, tm))
++
++        for t in my_teams:
++            sup = t.supervisor
++            members_list = []
++            for _, tm in assignments_by_team.get(t.id, []):
++                linked = tm.user
++                members_list.append({
++                    "memberId": tm.id,
++                    "userId": tm.user_id,
++                    "fullName": linked.display_name if linked else tm.full_name,
++                    "username": linked.username if linked else tm.username,
++                    "role": linked.role if linked else None,
++                    "jobTitle": linked.job_title if linked else None,
++                    "phone": linked.phone if linked else None,
++                    "avatarUrl": linked.avatar_url if linked else None,
++                    "presenceStatus": (linked.presence_status or "idle") if linked else "offline",
++                    "isMe": tm.user_id == user.id,
++                })
++            teams_payload.append({
++                "id": t.id,
++                "name": t.name,
++                "description": t.description,
++                "supervisor": (
++                    {
++                        "id": sup.id,
++                        "username": sup.username,
++                        "displayName": sup.display_name,
++                        "role": sup.role,
++                        "jobTitle": sup.job_title,
++                        "phone": sup.phone,
++                        "avatarUrl": sup.avatar_url,
++                        "presenceStatus": sup.presence_status or "idle",
++                    }
++                    if sup
++                    else None
++                ),
++                "members": members_list,
++            })
++
++    total_notes = db.query(func.count(EngineerNote.id)).filter(EngineerNote.user_id == user.id).scalar() or 0
++    completed_notes = (
++        db.query(func.count(EngineerNote.id))
++        .filter(EngineerNote.user_id == user.id, EngineerNote.is_completed.is_(True))
++        .scalar()
++        or 0
++    )
++
++    return {
++        "profile": _serialize_profile(user),
++        "member": (
++            {
++                "id": member.id,
++                "fullName": member.full_name,
++                "username": member.username,
++                "isActive": member.is_active,
++            }
++            if member
++            else None
++        ),
++        "teams": teams_payload,
++        "noteStats": {
++            "total": total_notes,
++            "completed": completed_notes,
++            "pending": max(0, total_notes - completed_notes),
++        },
++    }
++
++
++# ---------- Profile & Password ----------
++@router.get("/profile")
++def get_profile(
++    db: Session = Depends(get_db),
++    current: CurrentUser = Depends(require_auth),
++):
++    user = _load_user_or_404(db, current.id)
++    return _serialize_profile(user)
++
++
++class ProfilePatch(BaseModel):
++    displayName: Optional[str] = Field(default=None, min_length=1, max_length=120)
++    phone: Optional[str] = Field(default=None, max_length=30)
++
++
++@router.patch("/profile")
++def update_profile(
++    body: ProfilePatch,
++    db: Session = Depends(get_db),
++    current: CurrentUser = Depends(require_auth),
++):
++    user = _load_user_or_404(db, current.id)
++    old_values = {"displayName": user.display_name, "phone": user.phone}
++
++    if body.displayName is not None:
++        clean_name = body.displayName.strip()
++        if not clean_name:
++            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Full name cannot be empty")
++        user.display_name = clean_name
++        member = db.query(TeamMember).filter(TeamMember.user_id == user.id).first()
++        if member:
++            member.full_name = clean_name
++
++    if body.phone is not None:
++        clean_phone = body.phone.strip()
++        if clean_phone:
++            if not PHONE_RE.fullmatch(clean_phone):
++                raise HTTPException(
++                    status.HTTP_400_BAD_REQUEST,
++                    "Phone number must be 5–30 characters using digits, +, -, spaces, or parentheses",
++                )
++            user.phone = clean_phone
++        else:
++            user.phone = None
++
++    write_audit(
++        db,
++        current.id,
++        "ENGINEER_PROFILE_UPDATED",
++        {
++            "old": old_values,
++            "new": {"displayName": user.display_name, "phone": user.phone},
++        },
++    )
++    db.commit()
++    db.refresh(user)
++    return _serialize_profile(user)
++
++
++class PasswordChange(BaseModel):
++    currentPassword: str = Field(min_length=1)
++    newPassword: str = Field(min_length=8, max_length=128)
++
++
++@router.post("/profile/password")
++def change_password(
++    body: PasswordChange,
++    db: Session = Depends(get_db),
++    current: CurrentUser = Depends(require_auth),
++):
++    user = _load_user_or_404(db, current.id)
++    if not user.password_hash or not verify_password(body.currentPassword, user.password_hash):
++        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Current password is incorrect")
++    if body.newPassword == body.currentPassword:
++        raise HTTPException(status.HTTP_400_BAD_REQUEST, "New password must be different from current password")
++
++    user.password_hash = hash_password(body.newPassword)
++    write_audit(db, current.id, "USER_PASSWORD_CHANGED", {"userId": user.id})
++    db.commit()
++    return {"ok": True}
++
++
++# ---------- Avatar Upload & Serving ----------
++@router.post("/profile/avatar")
++async def upload_avatar(
++    file: UploadFile = File(...),
++    db: Session = Depends(get_db),
++    current: CurrentUser = Depends(require_auth),
++):
++    user = _load_user_or_404(db, current.id)
++    chunks: list[bytes] = []
++    total = 0
++    while True:
++        chunk = await file.read(64 * 1024)
++        if not chunk:
++            break
++        total += len(chunk)
++        if total > MAX_AVATAR_BYTES:
++            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Avatar image must be 2MB or smaller")
++        chunks.append(chunk)
++
++    data = b"".join(chunks)
++    ext = _detect_image_ext(data)
++    if not ext:
++        raise HTTPException(
++            status.HTTP_400_BAD_REQUEST,
++            "Only valid PNG, JPEG, or WEBP image files are allowed",
++        )
++
++    AVATAR_DIR.mkdir(parents=True, exist_ok=True)
++    filename = f"u{user.id}_{uuid.uuid4().hex[:12]}.{ext}"
++    target = (AVATAR_DIR / filename).resolve()
++    if not target.is_relative_to(AVATAR_DIR.resolve()):
++        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid file path")
++
++    _remove_local_avatar(user.avatar_url)
++    target.write_bytes(data)
++
++    user.avatar_url = f"/api/engineer/avatar/{filename}"
++    write_audit(db, current.id, "ENGINEER_AVATAR_UPDATED", {"userId": user.id})
++    db.commit()
++    db.refresh(user)
++    return {"avatarUrl": user.avatar_url}
++
++
++@router.delete("/profile/avatar")
++def delete_avatar(
++    db: Session = Depends(get_db),
++    current: CurrentUser = Depends(require_auth),
++):
++    user = _load_user_or_404(db, current.id)
++    _remove_local_avatar(user.avatar_url)
++    user.avatar_url = None
++    write_audit(db, current.id, "ENGINEER_AVATAR_REMOVED", {"userId": user.id})
++    db.commit()
++    return {"ok": True, "avatarUrl": None}
++
++
++@router.get("/avatar/{filename}")
++def get_avatar(filename: str):
++    if not SAFE_AVATAR_NAME_RE.fullmatch(filename):
++        raise HTTPException(status.HTTP_404_NOT_FOUND, "Avatar not found")
++    base = AVATAR_DIR.resolve()
++    target = (base / filename).resolve()
++    if not target.is_relative_to(base) or not target.is_file():
++        raise HTTPException(status.HTTP_404_NOT_FOUND, "Avatar not found")
++    return FileResponse(target, headers={"Cache-Control": "public, max-age=3600"})
++
++
++# ---------- Presence Status ----------
++class PresenceUpdate(BaseModel):
++    status: str = Field(pattern="^(online|idle|busy|away|offline)$")
++
++
++@router.patch("/presence")
++def update_presence(
++    body: PresenceUpdate,
++    db: Session = Depends(get_db),
++    current: CurrentUser = Depends(require_auth),
++):
++    user = _load_user_or_404(db, current.id)
++    user.presence_status = body.status
++    user.presence_updated_at = datetime.now(timezone.utc)
++    db.commit()
++    db.refresh(user)
++    return {
++        "presenceStatus": user.presence_status,
++        "presenceUpdatedAt": user.presence_updated_at.isoformat() if user.presence_updated_at else None,
++    }
++
++
++# ---------- Personal Notes & To-Do List ----------
++@router.get("/notes")
++def list_notes(
++    status_filter: str = Query("all", alias="status", pattern="^(all|pending|completed)$"),
++    color: Optional[str] = Query(None),
++    db: Session = Depends(get_db),
++    current: CurrentUser = Depends(require_permission("engineer.view")),
++):
++    q = db.query(EngineerNote).filter(EngineerNote.user_id == current.id)
++    if status_filter == "pending":
++        q = q.filter(EngineerNote.is_completed.is_(False))
++    elif status_filter == "completed":
++        q = q.filter(EngineerNote.is_completed.is_(True))
++    if color:
++        if color not in VALID_NOTE_COLORS:
++            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid note color")
++        q = q.filter(EngineerNote.color == color)
++
++    rows = q.order_by(EngineerNote.is_completed.asc(), EngineerNote.updated_at.desc(), EngineerNote.id.desc()).all()
++    return [_serialize_note(n) for n in rows]
++
++
++class NoteCreate(BaseModel):
++    title: str = Field(min_length=1, max_length=200)
++    content: Optional[str] = Field(default="", max_length=2000)
++    color: str = Field(default="indigo", pattern="^(indigo|teal|amber|rose|emerald|slate)$")
++
++
++@router.post("/notes", status_code=status.HTTP_201_CREATED)
++def create_note(
++    body: NoteCreate,
++    db: Session = Depends(get_db),
++    current: CurrentUser = Depends(require_permission("engineer.view")),
++):
++    clean_title = body.title.strip()
++    if not clean_title:
++        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Task title is required")
++
++    now = datetime.now(timezone.utc)
++    note = EngineerNote(
++        user_id=current.id,
++        title=clean_title,
++        content=(body.content or "").strip(),
++        color=body.color,
++        is_completed=False,
++        created_at=now,
++        updated_at=now,
++    )
++    db.add(note)
++    db.commit()
++    db.refresh(note)
++    return _serialize_note(note)
++
++
++class NotePatch(BaseModel):
++    title: Optional[str] = Field(default=None, min_length=1, max_length=200)
++    content: Optional[str] = Field(default=None, max_length=2000)
++    color: Optional[str] = Field(default=None, pattern="^(indigo|teal|amber|rose|emerald|slate)$")
++    isCompleted: Optional[bool] = None
++
++
++@router.patch("/notes/{note_id}")
++def update_note(
++    note_id: int,
++    body: NotePatch,
++    db: Session = Depends(get_db),
++    current: CurrentUser = Depends(require_permission("engineer.view")),
++):
++    note = (
++        db.query(EngineerNote)
++        .filter(EngineerNote.id == note_id, EngineerNote.user_id == current.id)
++        .first()
++    )
++    if not note:
++        raise HTTPException(status.HTTP_404_NOT_FOUND, "Note not found")
++
++    if body.title is not None:
++        clean_title = body.title.strip()
++        if not clean_title:
++            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Task title cannot be empty")
++        note.title = clean_title
++    if body.content is not None:
++        note.content = body.content.strip()
++    if body.color is not None:
++        note.color = body.color
++    if body.isCompleted is not None:
++        note.is_completed = body.isCompleted
++
++    note.updated_at = datetime.now(timezone.utc)
++    db.commit()
++    db.refresh(note)
++    return _serialize_note(note)
++
++
++@router.delete("/notes/{note_id}", status_code=status.HTTP_204_NO_CONTENT)
++def delete_note(
++    note_id: int,
++    db: Session = Depends(get_db),
++    current: CurrentUser = Depends(require_permission("engineer.view")),
++):
++    note = (
++        db.query(EngineerNote)
++        .filter(EngineerNote.id == note_id, EngineerNote.user_id == current.id)
++        .first()
++    )
++    if not note:
++        raise HTTPException(status.HTTP_404_NOT_FOUND, "Note not found")
++    db.delete(note)
++    db.commit()
+diff --git a/app/routers/users_router.py b/app/routers/users_router.py
+index 11de4c5..f0ba913 100644
+--- a/app/routers/users_router.py
++++ b/app/routers/users_router.py
+@@ -1,31 +1,95 @@
+ """User management: list/create/update/deactivate accounts. Every route here
+ is admin-only — this is the panel that decides who else can log in at all."""
++import re
+ from typing import Optional
+ 
+ from fastapi import APIRouter, Depends, HTTPException, status
+ from pydantic import BaseModel, Field
++from sqlalchemy import func
+ from sqlalchemy.orm import Session
+ 
+ from ..db.session import get_db
+-from ..db.models import User, TeamMember
++from ..db.models import User, TeamMember, Team, TeamAssignment, EngineerNote
+ from ..auth import require_auth, require_role, hash_password, CurrentUser
+ from ..audit import write_audit
+ 
+ router = APIRouter(prefix="/api/users", tags=["users"])
+ admin_only = require_role("admin")
++PHONE_RE = re.compile(r"^[0-9+\-\s()]{5,30}$")
++
++
++def _clean_phone(value: Optional[str]) -> Optional[str]:
++    if value is None:
++        return None
++    cleaned = value.strip()
++    if not cleaned:
++        return None
++    if not PHONE_RE.fullmatch(cleaned):
++        raise HTTPException(
++            status.HTTP_400_BAD_REQUEST,
++            "Phone number must be 5–30 characters using digits, +, -, spaces, or parentheses",
++        )
++    return cleaned
+ 
+ 
+ def serialize(u: User) -> dict:
+     return {
+-        "id": u.id, "username": u.username, "displayName": u.display_name,
+-        "role": u.role, "isActive": u.is_active,
++        "id": u.id,
++        "username": u.username,
++        "displayName": u.display_name,
++        "role": u.role,
++        "phone": u.phone,
++        "jobTitle": u.job_title,
++        "avatarUrl": u.avatar_url,
++        "presenceStatus": u.presence_status or "idle",
++        "presenceUpdatedAt": u.presence_updated_at.isoformat() if u.presence_updated_at else None,
++        "isActive": u.is_active,
++        "createdAt": u.created_at.isoformat() if u.created_at else None,
+     }
+ 
+ 
+ @router.get("")
+ def list_users(db: Session = Depends(get_db), _=Depends(admin_only)):
+     users = db.query(User).order_by(User.username).all()
+-    return [serialize(u) for u in users]
++
++    member_rows = db.query(TeamMember).filter(TeamMember.user_id.isnot(None)).all()
++    member_by_user = {m.user_id: m for m in member_rows}
++    member_ids = [m.id for m in member_rows]
++
++    teams_by_member: dict[int, list[dict]] = {}
++    if member_ids:
++        team_rows = (
++            db.query(TeamAssignment.team_member_id, Team.id, Team.name)
++            .join(Team, Team.id == TeamAssignment.team_id)
++            .filter(TeamAssignment.team_member_id.in_(member_ids), Team.is_active.is_(True))
++            .order_by(Team.name)
++            .all()
++        )
++        for tm_id, t_id, t_name in team_rows:
++            teams_by_member.setdefault(tm_id, []).append({"id": t_id, "name": t_name})
++
++    note_counts_rows = (
++        db.query(
++            EngineerNote.user_id,
++            func.count(EngineerNote.id),
++            func.count(EngineerNote.id).filter(EngineerNote.is_completed.is_(True)),
++        )
++        .group_by(EngineerNote.user_id)
++        .all()
++    )
++    notes_by_user = {
++        uid: {"total": total, "completed": completed, "pending": max(0, total - completed)}
++        for uid, total, completed in note_counts_rows
++    }
++
++    result = []
++    for u in users:
++        item = serialize(u)
++        m = member_by_user.get(u.id)
++        item["teams"] = teams_by_member.get(m.id, []) if m else []
++        item["noteStats"] = notes_by_user.get(u.id, {"total": 0, "completed": 0, "pending": 0})
++        result.append(item)
++    return result
+ 
+ 
+ class UserCreate(BaseModel):
+@@ -33,6 +97,8 @@ class UserCreate(BaseModel):
+     displayName: str = Field(min_length=1, max_length=120)
+     password: str = Field(min_length=8)
+     role: str = Field(pattern="^(admin|team_leader|supervisor|agent)$")
++    phone: Optional[str] = Field(default=None, max_length=30)
++    jobTitle: Optional[str] = Field(default=None, max_length=120)
+     addToMembers: bool = False
+ 
+ 
+@@ -41,9 +107,18 @@ def create_user(body: UserCreate, db: Session = Depends(get_db), current: Curren
+     existing = db.query(User).filter(User.username == body.username).first()
+     if existing:
+         raise HTTPException(status.HTTP_409_CONFLICT, "That username is already taken")
++
++    clean_phone = _clean_phone(body.phone)
++    clean_job = body.jobTitle.strip() if body.jobTitle else None
++
+     user = User(
+-        username=body.username, display_name=body.displayName,
+-        password_hash=hash_password(body.password), role=body.role, is_active=True,
++        username=body.username,
++        display_name=body.displayName.strip(),
++        password_hash=hash_password(body.password),
++        role=body.role,
++        phone=clean_phone,
++        job_title=clean_job or None,
++        is_active=True,
+     )
+     db.add(user)
+     db.flush()
+@@ -79,6 +154,8 @@ def create_user(body: UserCreate, db: Session = Depends(get_db), current: Curren
+             "userId": user.id,
+             "username": user.username,
+             "role": user.role,
++            "jobTitle": user.job_title,
++            "phone": user.phone,
+             "addToMembers": body.addToMembers,
+             "memberId": member.id if member else None,
+         },
+@@ -92,6 +169,8 @@ def create_user(body: UserCreate, db: Session = Depends(get_db), current: Curren
+ class UserPatch(BaseModel):
+     displayName: Optional[str] = None
+     role: Optional[str] = Field(default=None, pattern="^(admin|team_leader|supervisor|agent)$")
++    phone: Optional[str] = Field(default=None, max_length=30)
++    jobTitle: Optional[str] = Field(default=None, max_length=120)
+     isActive: Optional[bool] = None
+     password: Optional[str] = Field(default=None, min_length=8)
+ 
+@@ -109,13 +188,23 @@ def update_user(user_id: int, body: UserPatch, db: Session = Depends(get_db), cu
+     old_values = {
+         "displayName": user.display_name,
+         "role": user.role,
++        "phone": user.phone,
++        "jobTitle": user.job_title,
+         "isActive": user.is_active,
+     }
+ 
+     if body.displayName is not None:
+-        user.display_name = body.displayName
++        clean_name = body.displayName.strip()
++        if not clean_name:
++            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Display name cannot be empty")
++        user.display_name = clean_name
+     if body.role is not None:
+         user.role = body.role
++    if body.phone is not None:
++        user.phone = _clean_phone(body.phone)
++    if body.jobTitle is not None:
++        clean_job = body.jobTitle.strip()
++        user.job_title = clean_job or None
+     if body.isActive is not None:
+         user.is_active = body.isActive
+     if body.password:
+@@ -132,6 +221,8 @@ def update_user(user_id: int, body: UserPatch, db: Session = Depends(get_db), cu
+     new_values = {
+         "displayName": user.display_name,
+         "role": user.role,
++        "phone": user.phone,
++        "jobTitle": user.job_title,
+         "isActive": user.is_active,
+     }
+ 
+diff --git a/main.py b/main.py
+index 029f853..4ac1d4c 100644
+--- a/main.py
++++ b/main.py
+@@ -1,7 +1,7 @@
+ import os
+ from pathlib import Path
+-
+ from dotenv import load_dotenv
++
+ load_dotenv()  # must run before any module reads os.environ (db session, auth)
+ 
+ from fastapi import FastAPI, Request
+@@ -21,12 +21,13 @@ from app.routers.admin_router import router as admin_router
+ from app.routers.permissions_router import router as permissions_router
+ from app.routers.teams_router import router as teams_router
+ from app.routers.members_router import router as members_router
++from app.routers.engineer_router import router as engineer_router
+ 
+ app = FastAPI(title="Service Desk Hub API")
+-
+ app.state.limiter = limiter
+ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+ 
++
+ # FastAPI's default error body is {"detail": "..."}, but every page in this project
+ # (login forms, save-to-history widgets, the admin panel) reads `data.error`. Without
+ # this, every failed request silently showed "undefined" instead of the real message.
+@@ -34,12 +35,14 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+ async def http_exception_handler(request: Request, exc: HTTPException):
+     return JSONResponse(status_code=exc.status_code, content={"error": exc.detail})
+ 
++
+ @app.exception_handler(RequestValidationError)
+ async def validation_exception_handler(request: Request, exc: RequestValidationError):
+     first = exc.errors()[0] if exc.errors() else None
+     message = f"{'.'.join(str(p) for p in first['loc'])}: {first['msg']}" if first else "Invalid request"
+     return JSONResponse(status_code=422, content={"error": message})
+ 
++
+ allowed_origins = [o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()]
+ app.add_middleware(
+     CORSMiddleware,
+@@ -57,6 +60,7 @@ app.include_router(admin_router)
+ app.include_router(permissions_router)
+ app.include_router(teams_router)
+ app.include_router(members_router)
++app.include_router(engineer_router)
+ 
+ 
+ @app.get("/api/health")
+@@ -69,12 +73,22 @@ def root():
+     return RedirectResponse(url="/dashboard/")
+ 
+ 
++@app.get("/hub")
++def hub_redirect():
++    return RedirectResponse(url="/dashboard/")
++
++
++@app.get("/engineer")
++def engineer_redirect():
++    return RedirectResponse(url="/dashboard/engineer-dashboard.html")
++
++
+ # Serves public/admin/index.html at http://localhost:4000/admin — a quick way to
+ # confirm the whole stack (DB + API + auth) works before wiring up the real dashboard.
+ public_dir = Path(__file__).parent / "public"
+ app.mount("/admin", StaticFiles(directory=public_dir / "admin", html=True), name="admin")
+ 
+-# Serves the full dashboard suite (hub shell + SDCM/AICC/SLA reports + Shift Roster)
++# Serves the full dashboard suite (hub shell + SDCM/AICC/SLA reports + Shift Roster + Engineer Dashboard)
+ # at http://localhost:4000/dashboard/ — this is the actual product, unchanged from
+ # the standalone version, just hosted by this same server for convenience.
+ app.mount("/dashboard", StaticFiles(directory=public_dir / "dashboard", html=True), name="dashboard")
+diff --git a/public/dashboard/admin-panel.html b/public/dashboard/admin-panel.html
+index 2111e41..847419f 100644
+--- a/public/dashboard/admin-panel.html
++++ b/public/dashboard/admin-panel.html
+@@ -78,6 +78,19 @@ tbody tr{transition:.15s}tbody tr:hover{background:#fafcfe}
+ @media(max-width:1050px){.cards,.role-cards{grid-template-columns:repeat(2,1fr)}.grid{grid-template-columns:1fr}.side{width:220px}.main{margin-left:220px;width:calc(100% - 220px)}}
+ @media(max-width:760px){.side{position:relative;width:100%;min-height:auto}.main{margin-left:0;width:100%}.app{display:block}.bottom{position:static;margin-top:20px}.top{padding:0 18px}.wrap{padding:20px 18px}.cards,.roles,.role-cards,.team-grid{grid-template-columns:1fr}.form{grid-template-columns:1fr 1fr}.search{width:190px}}
+ 
++.user-cell{display:flex;align-items:center;gap:11px;min-width:0}
++.user-mini{width:36px;height:36px;min-width:36px;border-radius:999px;overflow:hidden;display:grid;place-items:center;background:linear-gradient(135deg,#244064,#31577f);color:#fff;font-weight:750;font-size:12px;flex:none}
++.user-mini img,.profile-avatar img{width:100%;height:100%;object-fit:cover;display:block}
++.user-main{font-weight:650;color:var(--txt);line-height:1.3}
++.user-sub{font-size:11px;color:var(--muted)}
++.profile-head{display:flex;align-items:center;gap:14px;padding-bottom:14px;border-bottom:1px solid var(--line);margin-bottom:14px}
++.profile-head h3{margin:0;font-size:17px;font-weight:750}.profile-head p{margin:2px 0 0;color:var(--muted);font-size:12px}
++.profile-avatar{width:54px;height:54px;min-width:54px;border-radius:999px;overflow:hidden;display:grid;place-items:center;background:linear-gradient(135deg,#244064,#31577f);color:#fff;font-weight:800;font-size:16px;flex:none}
++.detail-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
++.detail-item{border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:#fafbfd}
++.detail-item .label{padding:0 0 4px;font-size:10px;letter-spacing:.08em;color:var(--muted);text-transform:uppercase}
++.detail-item .value{font-size:13px;font-weight:600;color:var(--txt)}
++@media(max-width:600px){.detail-grid{grid-template-columns:1fr}}
+ #content{width:100%;min-width:0}
+ .page{width:100%;min-width:0;box-sizing:border-box}
+ </style>
+@@ -94,7 +107,7 @@ tbody tr{transition:.15s}tbody tr:hover{background:#fafcfe}
+ <section class="page" data-page="users">
+ <div class="module-hero"><div class="section-title"><div><div class="crumb" style="margin-bottom:6px">Administration / Identity</div><h1>User Management</h1><p>Manage Service Desk accounts, roles and account access from one workspace.</p></div><div class="hero-actions"><button class="light" onclick="loadUsers()">↻ Refresh</button><button class="primary" id="create-user-btn" onclick="openUserModal()">+ Create User</button></div></div></div>
+ <div class="cards"><div class="card stat"><div><span class="kpi-label">Total Users</span><div class="num" id="u-total">—</div><span class="muted">all accounts</span></div><div class="icon">♙</div></div><div class="card stat"><div><span class="kpi-label">Active</span><div class="num" id="u-active">—</div><span class="muted">enabled accounts</span></div><div class="icon">✓</div></div><div class="card stat"><div><span class="kpi-label">Inactive</span><div class="num" id="u-inactive">—</div><span class="muted">disabled accounts</span></div><div class="icon">○</div></div><div class="card stat"><div><span class="kpi-label">Administrators</span><div class="num" id="u-admins">—</div><span class="muted">privileged accounts</span></div><div class="icon">◆</div></div></div>
+-<div class="card" style="padding:0;overflow:hidden"><div class="user-toolbar"><div class="toolbar" style="margin:0"><input class="grow" id="userSearch" placeholder="Search by username or display name..."><select id="userRoleFilter"><option value="">All roles</option><option value="admin">Admin</option><option value="team_leader">Team Leader</option><option value="supervisor">Supervisor</option><option value="agent">Agent</option></select><select id="userStatusFilter"><option value="">All status</option><option value="active">Active</option><option value="inactive">Inactive</option></select></div></div><div class="table-wrap"><table class="user-table"><thead><tr><th>User</th><th>Role</th><th>Roster Member</th><th>Status</th><th>Actions</th></tr></thead><tbody id="users-table"><tr><td colspan="5" class="empty">Loading users...</td></tr></tbody></table></div></div>
++<div class="card" style="padding:0;overflow:hidden"><div class="user-toolbar"><div class="toolbar" style="margin:0"><input class="grow" id="userSearch" placeholder="Search by username or display name..."><select id="userRoleFilter"><option value="">All roles</option><option value="admin">Admin</option><option value="team_leader">Team Leader</option><option value="supervisor">Supervisor</option><option value="agent">Agent</option></select><select id="userStatusFilter"><option value="">All status</option><option value="active">Active</option><option value="inactive">Inactive</option></select></div></div><div class="table-wrap"><table class="user-table"><thead><tr><th>User</th><th>Position &amp; Phone</th><th>Role</th><th>Presence</th><th>Roster Member</th><th>Status</th><th>Actions</th></tr></thead><tbody id="users-table"><tr><td colspan="7" class="empty">Loading users...</td></tr></tbody></table></div></div>
+ </section>
+ 
+ <section class="page" data-page="roles"><div class="module-hero"><h1>Roles & Permissions</h1><p>Review the access model for every Service Desk role. Changes are controlled by backend permissions.</p></div><div class="role-cards" id="role-cards"></div><div class="card"><div class="section-title"><div><h2 id="selected-role-title">Role Permissions</h2><span id="perm-notice" class="muted"></span></div><select id="role-select" class="role-select" onchange="selectRole(this.value)"></select></div><div class="table-wrap" style="margin-top:14px"><table class="perm-table"><thead><tr><th>Permission</th><th>Key</th><th>Status</th><th>Change</th></tr></thead><tbody id="permissions-table"></tbody></table></div></div></section>
+@@ -222,8 +235,8 @@ tbody tr{transition:.15s}tbody tr:hover{background:#fafcfe}
+ <section class="page" data-page="settings"><div class="module-hero"><h1>System Settings</h1><p>Administration-level configuration and system health.</p></div><div class="card feature-note"><div class="icon">⚙</div><div><h2>Restricted settings</h2><p class="muted">This area is intentionally restricted to roles with the corresponding settings permission.</p></div></section>
+ </div></div></main></div>
+ <div id="toast" class="toast"></div>
+-<div id="userModal" class="modal"><div class="modal-box"><div class="modal-head"><h2 id="userModalTitle">Create User</h2><button class="btn-sm light" onclick="closeModal('userModal')">✕</button></div><div class="form"><div><label class="field-label">Username</label><input id="nu" class="field"></div><div><label class="field-label">Display name</label><input id="nd" class="field"></div><div><label class="field-label">Password <span class="muted" id="password-hint"></span></label><input id="np" class="field" type="password" placeholder="8+ characters"></div><div><label class="field-label">Role</label><select id="nr" class="field"><option value="agent">Agent</option><option value="team_leader">Team Leader</option><option value="supervisor">Supervisor</option><option value="admin">Admin</option></select></div></div>
+-<div style="margin-top:14px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:#f8fafc">
++<div id="userModal" class="modal"><div class="modal-box"><div class="modal-head"><h2 id="userModalTitle">Create User</h2><button class="btn-sm light" onclick="closeModal('userModal')">✕</button></div><div class="form"><div><label class="field-label">Username</label><input id="nu" class="field"></div><div><label class="field-label">Display name</label><input id="nd" class="field"></div><div><label class="field-label">Position / Job Title</label><input id="nj" class="field" placeholder="e.g. Service Desk Engineer"></div><div><label class="field-label">Phone Number</label><input id="nph" class="field" placeholder="+98 912 000 0000"></div><div><label class="field-label">Password <span class="muted" id="password-hint"></span></label><input id="np" class="field" type="password" placeholder="8+ characters"></div><div><label class="field-label">Role</label><select id="nr" class="field"><option value="agent">Agent</option><option value="team_leader">Team Leader</option><option value="supervisor">Supervisor</option><option value="admin">Admin</option></select></div></div>
++<div id="addToMembersWrap" style="margin-top:14px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:#f8fafc">
+   <label style="display:flex;align-items:center;gap:9px;cursor:pointer;font-size:12px;font-weight:650">
+     <input type="checkbox" id="addToMembers" style="width:15px;height:15px">
+     <span>Add to Members</span>
+@@ -243,7 +256,7 @@ let me=null,roleMap={},permissions=[],allUsers=[],allMembers=[],teams=[],supervi
+ function token(){try{return JSON.parse(localStorage.getItem('sdhub_api_token')||'null')?.token||''}catch{return ''}}
+ function logout(){if(!confirm('Log out of Service Desk Hub?'))return;localStorage.removeItem('sdhub_api_token');try{if(window.top!==window.self)window.top.location.href='/dashboard/index.html';else location.href='/dashboard/index.html'}catch{location.href='/dashboard/index.html'}}
+ function base(){return localStorage.getItem('sdhub_api_base')||location.origin}
+-async function api(path,opt={}){const t=token();const r=await fetch(base()+path,{...opt,headers:{'Content-Type':'application/json',...(opt.headers||{}),...(t?{Authorization:'Bearer '+t}:{})}});let d={};try{d=await r.json()}catch{}if(!r.ok)throw Error(d.detail||d.message||`HTTP ${r.status}`);return d}
++async function api(path,opt={}){const t=token();const r=await fetch(base()+path,{...opt,headers:{'Content-Type':'application/json',...(opt.headers||{}),...(t?{Authorization:'Bearer '+t}:{})}});let d={};try{d=await r.json()}catch{}if(!r.ok)throw Error(d.error||d.detail||d.message||`HTTP ${r.status}`);return d}
+ function esc(s){return String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]))}
+ function can(k){if(me?.role==='admin')return true;return !!(roleMap[me?.role]||[]).find(x=>x.key===k)?.allowed}
+ function toast(s){const e=document.getElementById('toast');e.textContent=s;e.style.display='block';setTimeout(()=>e.style.display='none',2200)}
+@@ -254,6 +267,11 @@ function applyAccess(){document.getElementById('create-user-btn').classList.togg
+ async function loadOverview(){try{const o=await api('/api/admin/overview'),r=o.roles||{};const isAdmin=me?.role==='admin';document.getElementById('user-stat').classList.toggle('hidden',!isAdmin);document.getElementById('total').textContent=o.users?.total??'—';document.getElementById('active').textContent=(o.users?.active??'—')+' active';document.getElementById('members').textContent=o.team?.activeMembers??'—';document.getElementById('entries').textContent=o.roster?.todayEntries??'—';document.getElementById('holidays').textContent=o.upcomingHolidays??'—';['admin','team_leader','supervisor','agent'].forEach(x=>document.getElementById({admin:'admins',team_leader:'leaders',supervisor:'supervisors',agent:'agents'}[x]).textContent=r[x]??0);const n=Math.max(1,o.users?.total||1);['A','L','S','G'].forEach((x,i)=>document.getElementById('bar'+x).style.width=(Object.values(r)[i]||0)/n*100+'%');document.getElementById('quick-access').innerHTML=navItems.filter(x=>x[0]!=='overview'&&(x[0]==='overview'||can(x[3]))).slice(0,5).map(x=>`<div class="activity" style="cursor:pointer" onclick="showPage('${x[0]}')"><div class="dot"></div><div><b>${x[2]}</b><br><span class="muted">Open workspace →</span></div></div>`).join('')||'<div class="empty">No additional modules available.</div>'}catch(e){toast(e.message)}}
+ function userFiltered(){const q=(document.getElementById('userSearch').value||'').toLowerCase(),rf=document.getElementById('userRoleFilter').value,sf=document.getElementById('userStatusFilter').value;return allUsers.filter(u=>(!q||(u.username+' '+u.displayName).toLowerCase().includes(q))&&(!rf||u.role===rf)&&(!sf||(sf==='active')===!!u.isActive))}
+ function initials(u){return (u.displayName||u.username||'?').split(/\s+/).map(x=>x[0]).join('').slice(0,2).toUpperCase()}
++const presenceColors={online:'#16a34a',idle:'#22c55e',busy:'#ef4444',away:'#f59e0b',offline:'#94a3b8'};
++const presenceNames={online:'Online',idle:'Idle',busy:'Busy',away:'Away',offline:'Offline'};
++function presenceBadge(s){const st=s||'idle';const dot=presenceColors[st]||'#94a3b8';const lbl=presenceNames[st]||st;return `<span class="badge inactive" style="display:inline-flex;align-items:center;gap:6px"><span style="width:8px;height:8px;border-radius:999px;background:${dot};display:inline-block"></span>${esc(lbl)}</span>`}
++function userMiniAvatar(u){if(u.avatarUrl){const src=u.avatarUrl.startsWith('http')?u.avatarUrl:base()+u.avatarUrl;return `<img src="${esc(src)}" alt="" style="width:100%;height:100%;object-fit:cover;border-radius:999px">`}return esc(initials(u))}
++
+ function renderUsers(){
+   const rows=userFiltered();
+ 
+@@ -266,25 +284,30 @@ function renderUsers(){
+     return `<tr>
+       <td>
+         <div class="user-cell">
+-          <div class="user-mini">${esc(initials(u))}</div>
++          <div class="user-mini" style="overflow:hidden">${userMiniAvatar(u)}</div>
+           <div>
+             <div class="user-main">${esc(u.displayName||u.username)}</div>
+             <div class="user-sub">${esc(u.username)}</div>
+           </div>
+         </div>
+       </td>
++      <td>
++        <div class="user-main">${esc(u.jobTitle||'—')}</div>
++        <div class="user-sub">${esc(u.phone||'No phone')}</div>
++      </td>
+       <td>${roleBadge(u.role)}</td>
++      <td>${presenceBadge(u.presenceStatus)}</td>
+       <td>${memberStatus}</td>
+       <td><span class="badge ${u.isActive?'agent':'inactive'}">${u.isActive?'Active':'Inactive'}</span></td>
+       <td class="user-action">
+         <div class="actions">
+           <button class="btn-sm light" onclick="viewUser(${u.id})">View</button>
+-          ${can('users.edit')&&u.id!==me?.id?`<button class="btn-sm light" onclick="editUser(${u.id})">Edit</button>`:''}
++          ${can('users.edit')?`<button class="btn-sm light" onclick="editUser(${u.id})">Edit</button>`:''}
+           ${can('users.disable')&&u.id!==me?.id?`<button class="btn-sm ${u.isActive?'danger':'light'}" onclick="toggleUser(${u.id},${u.isActive})">${u.isActive?'Disable':'Activate'}</button>`:''}
+         </div>
+       </td>
+     </tr>`;
+-  }).join('')||'<tr><td colspan="5" class="empty">No users match the selected filters.</td></tr>';
++  }).join('')||'<tr><td colspan="7" class="empty">No users match the selected filters.</td></tr>';
+ 
+   document.getElementById('u-total').textContent=allUsers.length;
+   document.getElementById('u-active').textContent=allUsers.filter(x=>x.isActive).length;
+@@ -317,12 +340,14 @@ async function loadUsers(){
+     toast(e.message);
+   }
+ }
+-function openUserModal(user=null){if(user&&!can('users.edit'))return;if(!user&&!can('users.create'))return;editingUserId=user?.id||null;document.getElementById('userModalTitle').textContent=user?'Edit User':'Create User';document.getElementById('userSaveBtn').textContent=user?'Save Changes':'Create User';document.getElementById('password-hint').textContent=user?'(leave blank to keep current)':'';nu.value=user?.username||'';nd.value=user?.displayName||'';np.value='';nr.value=user?.role||'agent';document.getElementById('user-msg').style.display='none';document.getElementById('userModal').classList.add('show')}
+-async function viewUser(id){const u=allUsers.find(x=>x.id===id);if(!u)return;document.getElementById('user-detail-body').innerHTML=`<div class="profile-head"><div class="profile-avatar">${esc(initials(u))}</div><div><h3>${esc(u.displayName||u.username)}</h3><p>${esc(u.username)}</p></div></div><div class="detail-grid"><div class="detail-item"><div class="label">Role</div><div class="value">${roleBadge(u.role)}</div></div><div class="detail-item"><div class="label">Status</div><div class="value"><span class="badge ${u.isActive?'agent':'inactive'}">${u.isActive?'Active':'Inactive'}</span></div></div><div class="detail-item"><div class="label">User ID</div><div class="value">${u.id}</div></div><div class="detail-item"><div class="label">Created</div><div class="value">${u.createdAt?new Date(u.createdAt).toLocaleString():'—'}</div></div></div><div class="actions" style="justify-content:flex-end;margin-top:18px">${can('users.edit')&&u.id!==me?.id?`<button class="light" onclick="closeModal('userDetailModal');editUser(${u.id})">Edit User</button>`:''}${can('users.disable')&&u.id!==me?.id?`<button class="${u.isActive?'danger':'light'}" onclick="closeModal('userDetailModal');toggleUser(${u.id},${u.isActive})">${u.isActive?'Disable User':'Activate User'}</button>`:''}</div>`;document.getElementById('userDetailModal').classList.add('show')}
++function openUserModal(user=null){if(user&&!can('users.edit'))return;if(!user&&!can('users.create'))return;editingUserId=user?.id||null;document.getElementById('userModalTitle').textContent=user?'Edit User':'Create User';document.getElementById('userSaveBtn').textContent=user?'Save Changes':'Create User';document.getElementById('password-hint').textContent=user?'(leave blank to keep current)':'';nu.value=user?.username||'';nu.disabled=!!user;nd.value=user?.displayName||'';nj.value=user?.jobTitle||'';nph.value=user?.phone||'';np.value='';nr.value=user?.role||'agent';nr.disabled=!!user&&user.id===me?.id;document.getElementById('addToMembersWrap').classList.toggle('hidden',!!user);document.getElementById('user-msg').style.display='none';document.getElementById('userModal').classList.add('show')}
++async function viewUser(id){const u=allUsers.find(x=>x.id===id);if(!u)return;const teamBadges=(u.teams||[]).length?u.teams.map(t=>`<span class="badge inactive">${esc(t.name)}</span>`).join(' '):'<span class="muted">No team assigned</span>';const ns=u.noteStats||{total:0,pending:0,completed:0};document.getElementById('user-detail-body').innerHTML=`<div class="profile-head"><div class="profile-avatar" style="overflow:hidden">${userMiniAvatar(u)}</div><div><h3>${esc(u.displayName||u.username)}</h3><p>${esc(u.username)}</p></div></div><div class="detail-grid"><div class="detail-item"><div class="label">Role</div><div class="value">${roleBadge(u.role)}</div></div><div class="detail-item"><div class="label">Presence</div><div class="value">${presenceBadge(u.presenceStatus)}</div></div><div class="detail-item"><div class="label">Position / Job Title</div><div class="value">${esc(u.jobTitle||'—')}</div></div><div class="detail-item"><div class="label">Phone Number</div><div class="value">${esc(u.phone||'—')}</div></div><div class="detail-item"><div class="label">Status</div><div class="value"><span class="badge ${u.isActive?'agent':'inactive'}">${u.isActive?'Active':'Inactive'}</span></div></div><div class="detail-item"><div class="label">Engineer Tasks</div><div class="value">${ns.pending} open · ${ns.completed} done</div></div><div class="detail-item"><div class="label">Teams</div><div class="value">${teamBadges}</div></div><div class="detail-item"><div class="label">Created</div><div class="value">${u.createdAt?new Date(u.createdAt).toLocaleString():'—'}</div></div></div><div class="actions" style="justify-content:flex-end;margin-top:18px">${can('users.edit')?`<button class="light" onclick="closeModal('userDetailModal');editUser(${u.id})">Edit User</button>`:''}${can('users.disable')&&u.id!==me?.id?`<button class="${u.isActive?'danger':'light'}" onclick="closeModal('userDetailModal');toggleUser(${u.id},${u.isActive})">${u.isActive?'Disable User':'Activate User'}</button>`:''}</div>`;document.getElementById('userDetailModal').classList.add('show')}
+ function editUser(id){const u=allUsers.find(x=>x.id===id);if(u)openUserModal(u)}
+-async function saveUser(){try{const username=nu.value.trim(),displayName=nd.value.trim(),role=nr.value,password=np.value;if(!username||!displayName)throw Error('Username and display name are required');if(editingUserId){const body={displayName,role};if(password)body.password=password;await api('/api/users/'+editingUserId,{method:'PATCH',body:JSON.stringify(body)});toast('User updated')}else{if(!password)throw Error('Password is required for a new user');await api('/api/users',{method:'POST',body:JSON.stringify({
++async function saveUser(){try{const username=nu.value.trim(),displayName=nd.value.trim(),jobTitle=nj.value.trim(),phone=nph.value.trim(),role=nr.value,password=np.value;if(!username||!displayName)throw Error('Username and display name are required');if(editingUserId){const body={displayName,jobTitle,phone};if(editingUserId!==me?.id)body.role=role;if(password)body.password=password;await api('/api/users/'+editingUserId,{method:'PATCH',body:JSON.stringify(body)});toast('User updated')}else{if(!password)throw Error('Password is required for a new user');await api('/api/users',{method:'POST',body:JSON.stringify({
+   username,
+   displayName,
++  jobTitle:jobTitle||null,
++  phone:phone||null,
+   password,
+   role,
+   addToMembers:document.getElementById('addToMembers').checked
+diff --git a/public/dashboard/engineer-dashboard.html b/public/dashboard/engineer-dashboard.html
+new file mode 100644
+index 0000000..6f00ed8
+--- /dev/null
++++ b/public/dashboard/engineer-dashboard.html
+@@ -0,0 +1,1468 @@
++<!DOCTYPE html>
++<html lang="en" dir="ltr">
++<head>
++<meta charset="UTF-8">
++<meta name="viewport" content="width=device-width, initial-scale=1.0">
++<title>Service Desk Hub — Engineer Dashboard</title>
++<link rel="preconnect" href="https://fonts.googleapis.com">
++<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
++<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Vazirmatn:wght@400;500;600;700;800&display=swap" rel="stylesheet">
++<style>
++  :root{
++    --bg:#f5f7fb;
++    --panel:#ffffff;
++    --panel-alt:#f8fafc;
++    --border:#e3e8f0;
++    --text:#0f172a;
++    --muted:#64748b;
++    --indigo:#4f46e5;
++    --indigo-dark:#4338ca;
++    --teal:#0d9488;
++    --danger:#dc2626;
++    --shadow-sm:0 2px 8px rgba(15,23,42,.04);
++    --shadow-md:0 10px 26px rgba(15,23,42,.08);
++    --radius:16px;
++  }
++  *{box-sizing:border-box}
++  html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:'Inter','Vazirmatn',system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased}
++  button,input,textarea,select{font-family:inherit;font-size:inherit}
++  a{color:inherit}
++
++  /* ===== Top Navigator Bar (matches SDHUB header + presence/profile spec) ===== */
++  .topbar{
++    position:sticky;top:0;z-index:50;
++    background:#ffffff;
++    border-bottom:1px solid #e6ebf3;
++    min-height:66px;
++    padding:10px 24px;
++    display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;
++  }
++  .topbar-left{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
++  .topbar-center{display:flex;align-items:center;gap:6px;background:#f1f5f9;padding:4px;border-radius:12px}
++  .topbar-right{display:flex;align-items:center;gap:12px;position:relative}
++
++  /* Split Sign Out | ● Idle capsule */
++  .session-pill{
++    display:inline-flex;align-items:center;
++    background:#ffffff;border:1px solid #dbe2ec;border-radius:999px;
++    box-shadow:0 1px 2px rgba(15,23,42,.04);
++    position:relative;
++  }
++  .pill-signout{
++    appearance:none;background:transparent;border:0;
++    padding:8px 15px;font-size:13px;font-weight:600;color:#0f172a;
++    cursor:pointer;border-radius:999px 0 0 999px;white-space:nowrap;
++  }
++  [dir="rtl"] .pill-signout{border-radius:0 999px 999px 0}
++  .pill-signout:hover{background:#f8fafc;color:var(--danger)}
++  .pill-divider{width:1px;height:20px;background:#e2e8f0;flex-shrink:0}
++  .presence-wrap{position:relative}
++  .pill-presence{
++    appearance:none;background:transparent;border:0;
++    padding:8px 14px;font-size:13px;font-weight:600;color:#0f172a;
++    display:inline-flex;align-items:center;gap:8px;cursor:pointer;
++    border-radius:0 999px 999px 0;white-space:nowrap;
++  }
++  [dir="rtl"] .pill-presence{border-radius:999px 0 0 999px}
++  .pill-presence:hover{background:#f8fafc}
++  .presence-dot{width:8px;height:8px;border-radius:999px;display:inline-block;flex-shrink:0}
++  .chevron-svg{width:14px;height:14px;color:#475569;transition:transform .15s}
++  .pill-presence[aria-expanded="true"] .chevron-svg,
++  .user-trigger[aria-expanded="true"] .chevron-svg{transform:rotate(180deg)}
++
++  /* Dropdown Menus */
++  .dropdown-menu{
++    position:absolute;top:calc(100% + 8px);left:0;min-width:210px;
++    background:#ffffff;border:1px solid var(--border);border-radius:14px;
++    box-shadow:var(--shadow-md);padding:6px;display:none;z-index:80;
++  }
++  .dropdown-menu.right{left:auto;right:0}
++  [dir="rtl"] .dropdown-menu{left:auto;right:0}
++  [dir="rtl"] .dropdown-menu.right{right:auto;left:0}
++  .dropdown-menu.show{display:block}
++  .dropdown-item{
++    width:100%;appearance:none;background:transparent;border:0;
++    padding:9px 11px;border-radius:10px;cursor:pointer;
++    display:flex;align-items:center;justify-content:space-between;gap:10px;
++    font-size:13px;font-weight:600;color:var(--text);text-align:start;
++  }
++  .dropdown-item:hover{background:#f1f5f9}
++  .dropdown-item.active{background:#eef2ff;color:var(--indigo)}
++  .dropdown-item-left{display:flex;align-items:center;gap:9px}
++  .dropdown-sep{height:1px;background:var(--border);margin:5px 4px}
++
++  /* Nav links & workspace tabs */
++  .hub-back{
++    display:inline-flex;align-items:center;gap:6px;
++    padding:7px 12px;border-radius:10px;border:1px solid var(--border);
++    background:#fff;text-decoration:none;font-size:12.5px;font-weight:600;color:#334155;
++  }
++  .hub-back:hover{background:#f8fafc;border-color:#cbd5e1}
++  .tab-btn{
++    appearance:none;border:0;background:transparent;
++    padding:8px 14px;border-radius:9px;font-size:13px;font-weight:600;
++    color:#475569;cursor:pointer;display:inline-flex;align-items:center;gap:7px;white-space:nowrap;
++  }
++  .tab-btn:hover{color:var(--text)}
++  .tab-btn.active{background:#ffffff;color:var(--indigo);box-shadow:0 1px 3px rgba(15,23,42,.08)}
++  .tab-count{
++    font-size:11px;font-weight:700;padding:1px 7px;border-radius:999px;
++    background:#e0e7ff;color:#3730a3;
++  }
++
++  /* Topbar right: Lang, Bell, User */
++  .lang-switch{display:inline-flex;border:1px solid var(--border);border-radius:9px;overflow:hidden;background:#f8fafc}
++  .lang-switch button{appearance:none;border:0;background:transparent;padding:5px 9px;font-size:11.5px;font-weight:700;color:var(--muted);cursor:pointer}
++  .lang-switch button.active{background:var(--indigo);color:#fff}
++
++  .bell-btn{
++    position:relative;appearance:none;border:0;background:transparent;
++    width:36px;height:36px;border-radius:999px;cursor:pointer;
++    display:inline-flex;align-items:center;justify-content:center;color:#334155;
++  }
++  .bell-btn:hover{background:#f1f5f9}
++  .bell-badge{
++    position:absolute;top:5px;right:6px;width:8px;height:8px;border-radius:999px;
++    background:#ef4444;border:2px solid #fff;display:none;
++  }
++  .bell-badge.show{display:block}
++  .notif-popover{width:300px;padding:12px}
++  .notif-head{display:flex;justify-content:space-between;align-items:center;font-size:12.5px;font-weight:700;padding:4px 6px 10px;border-bottom:1px solid var(--border)}
++  .notif-row{padding:9px 6px;font-size:12.5px;border-bottom:1px solid #f1f5f9;color:#334155}
++  .notif-row:last-child{border-bottom:0}
++
++  .user-trigger{
++    appearance:none;border:0;background:transparent;
++    padding:4px 8px 4px 4px;border-radius:999px;cursor:pointer;
++    display:inline-flex;align-items:center;gap:9px;color:#0f172a;
++  }
++  .user-trigger:hover{background:#f8fafc}
++  .nav-avatar{
++    width:34px;height:34px;border-radius:999px;overflow:hidden;
++    background:#dbeafe;display:inline-flex;align-items:center;justify-content:center;
++    flex-shrink:0;border:1px solid #cbd5e1;
++  }
++  .nav-avatar img{width:100%;height:100%;object-fit:cover;display:block}
++  .nav-username{font-size:13.5px;font-weight:600;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
++
++  /* ===== Layout Container ===== */
++  .container{max-width:1280px;margin:0 auto;padding:24px}
++  .page-panel{display:none}
++  .page-panel.active{display:block}
++
++  .card{
++    background:var(--panel);border:1px solid var(--border);
++    border-radius:var(--radius);box-shadow:var(--shadow-sm);padding:20px;
++  }
++  .grid-2{display:grid;grid-template-columns:1.35fr 1fr;gap:18px}
++  .grid-profile{display:grid;grid-template-columns:340px 1fr;gap:18px;align-items:start}
++  @media(max-width:960px){.grid-2,.grid-profile{grid-template-columns:1fr}}
++  @media(max-width:720px){
++    .topbar{padding:10px 14px}
++    .container{padding:14px}
++    .topbar-center{order:3;width:100%;justify-content:space-between;overflow-x:auto}
++    .nav-username{max-width:110px}
++  }
++
++  /* ===== Sign-In Gate ===== */
++  .auth-gate{max-width:420px;margin:64px auto;padding:28px}
++  .auth-gate h1{margin:0 0 6px;font-size:21px;font-weight:800}
++  .auth-gate p{margin:0 0 18px;font-size:13px;color:var(--muted)}
++
++  /* ===== Overview Hero & KPIs ===== */
++  .hero-card{
++    display:flex;align-items:center;justify-content:space-between;gap:20px;flex-wrap:wrap;
++    margin-bottom:18px;
++  }
++  .hero-identity{display:flex;align-items:center;gap:16px;min-width:260px}
++  .hero-avatar{
++    width:68px;height:68px;border-radius:999px;overflow:hidden;
++    background:#dbeafe;border:2px solid #e0e7ff;
++    display:flex;align-items:center;justify-content:center;cursor:pointer;flex-shrink:0;
++  }
++  .hero-avatar img{width:100%;height:100%;object-fit:cover}
++  .hero-name{margin:0;font-size:21px;font-weight:800;letter-spacing:-.02em}
++  .hero-sub{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px;font-size:12.5px;color:var(--muted)}
++  .badge{
++    display:inline-flex;align-items:center;gap:6px;
++    padding:3px 10px;border-radius:999px;font-size:11.5px;font-weight:700;
++  }
++  .badge-role{background:#eef2ff;color:#3730a3}
++  .badge-job{background:#f0fdfa;color:#0f766e;border:1px solid #ccfbf1}
++  .badge-presence{font-weight:700}
++
++  .kpi-strip{display:grid;grid-template-columns:repeat(4,minmax(120px,1fr));gap:12px;flex:1;min-width:320px}
++  @media(max-width:640px){.kpi-strip{grid-template-columns:repeat(2,1fr);min-width:100%}}
++  .kpi-box{background:var(--panel-alt);border:1px solid var(--border);border-radius:13px;padding:12px 14px}
++  .kpi-box b{display:block;font-size:22px;font-weight:800;color:var(--text)}
++  .kpi-box span{font-size:11.5px;color:var(--muted);font-weight:600}
++
++  .section-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
++  .section-head h2{margin:0;font-size:16px;font-weight:800}
++  .section-head p{margin:2px 0 0;font-size:12.5px;color:var(--muted)}
++
++  /* ===== Teams & Members ===== */
++  .team-stack{display:flex;flex-direction:column;gap:14px}
++  .team-box{border:1px solid var(--border);border-radius:14px;padding:16px;background:#fcfdff}
++  .team-top{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}
++  .team-title{margin:0;font-size:15.5px;font-weight:800}
++  .team-desc{margin:4px 0 0;font-size:12.5px;color:var(--muted)}
++  .supervisor-chip{
++    display:inline-flex;align-items:center;gap:8px;
++    padding:6px 11px;border-radius:10px;background:#f8fafc;border:1px solid var(--border);
++    font-size:12px;font-weight:600;
++  }
++  .members-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px}
++  .member-card{
++    display:flex;align-items:center;gap:11px;padding:10px 12px;
++    background:#fff;border:1px solid var(--border);border-radius:12px;
++  }
++  .member-card.is-me{border-color:#a5b4fc;background:#f5f7ff}
++  .mini-avatar{
++    width:38px;height:38px;border-radius:999px;overflow:hidden;
++    background:#e0e7ff;color:#3730a3;font-weight:800;font-size:13px;
++    display:flex;align-items:center;justify-content:center;flex-shrink:0;
++  }
++  .mini-avatar img{width:100%;height:100%;object-fit:cover}
++  .member-info{min-width:0;flex:1}
++  .member-name{font-size:13px;font-weight:700;display:flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
++  .member-meta{font-size:11.5px;color:var(--muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
++  .you-tag{font-size:10px;padding:1px 6px;border-radius:999px;background:var(--indigo);color:#fff;font-weight:700}
++
++  /* ===== Forms, Inputs, Buttons ===== */
++  .field-group{margin-bottom:14px}
++  .field-label{display:block;font-size:12px;font-weight:700;color:#334155;margin-bottom:6px}
++  .input,.textarea,.select{
++    width:100%;padding:10px 12px;border:1px solid #cbd5e1;border-radius:10px;
++    background:#fff;color:var(--text);font-size:13.5px;outline:none;transition:border-color .15s,box-shadow .15s;
++  }
++  .input:focus,.textarea:focus,.select:focus{border-color:var(--indigo);box-shadow:0 0 0 3px rgba(79,70,229,.12)}
++  .input[readonly]{background:#f8fafc;color:#475569;cursor:not-allowed}
++  .textarea{min-height:76px;resize:vertical}
++
++  .btn{
++    appearance:none;border:1px solid transparent;border-radius:10px;
++    padding:9px 15px;font-size:13px;font-weight:700;cursor:pointer;
++    display:inline-flex;align-items:center;justify-content:center;gap:7px;transition:all .15s;
++  }
++  .btn-primary{background:var(--indigo);color:#fff}
++  .btn-primary:hover{background:var(--indigo-dark)}
++  .btn-light{background:#fff;border-color:#cbd5e1;color:#1e293b}
++  .btn-light:hover{background:#f8fafc}
++  .btn-danger{background:#fef2f2;border-color:#fecaca;color:#b91c1c}
++  .btn-danger:hover{background:#fee2e2}
++  .btn-sm{padding:6px 10px;font-size:12px;border-radius:8px}
++
++  .alert{padding:10px 12px;border-radius:10px;font-size:12.5px;font-weight:600;margin-bottom:12px;display:none}
++  .alert.show{display:block}
++  .alert.error{background:#fef2f2;border:1px solid #fecaca;color:#b91c1c}
++  .alert.success{background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46}
++
++  /* ===== Notes & To-Do List ===== */
++  .notes-layout{display:grid;grid-template-columns:340px 1fr;gap:18px;align-items:start}
++  @media(max-width:960px){.notes-layout{grid-template-columns:1fr}}
++  .color-picker{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
++  .color-swatch{
++    width:26px;height:26px;border-radius:999px;border:2px solid transparent;
++    cursor:pointer;position:relative;transition:transform .12s;
++  }
++  .color-swatch:hover{transform:scale(1.1)}
++  .color-swatch.selected{border-color:#0f172a;box-shadow:0 0 0 2px #fff inset}
++
++  .filter-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:14px}
++  .filter-pills{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
++  .filter-pill{
++    appearance:none;border:1px solid var(--border);background:#fff;
++    padding:6px 12px;border-radius:999px;font-size:12px;font-weight:700;color:#475569;cursor:pointer;
++  }
++  .filter-pill.active{background:var(--indigo);border-color:var(--indigo);color:#fff}
++
++  .note-list{display:flex;flex-direction:column;gap:10px}
++  .note-card{
++    border:1px solid var(--border);border-radius:13px;padding:13px 15px;
++    background:#fff;display:flex;align-items:flex-start;gap:12px;
++    border-inline-start-width:5px;transition:box-shadow .15s;
++  }
++  .note-card:hover{box-shadow:0 4px 12px rgba(15,23,42,.05)}
++  .note-card.completed{opacity:.72}
++  .note-check{width:18px;height:18px;margin-top:2px;cursor:pointer;accent-color:var(--indigo);flex-shrink:0}
++  .note-body{flex:1;min-width:0}
++  .note-title{font-size:14px;font-weight:700;margin:0;word-break:break-word}
++  .note-card.completed .note-title{text-decoration:line-through;color:var(--muted)}
++  .note-desc{margin:5px 0 0;font-size:12.5px;color:#475569;white-space:pre-wrap;word-break:break-word}
++  .note-footer{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:10px}
++  .note-tag{font-size:11px;font-weight:700;padding:2px 9px;border-radius:999px}
++  .note-actions{display:flex;align-items:center;gap:6px}
++  .mini-dot-btn{
++    width:16px;height:16px;border-radius:999px;border:1.5px solid rgba(15,23,42,.15);
++    cursor:pointer;padding:0;
++  }
++  .mini-dot-btn.active{border-color:#0f172a;transform:scale(1.15)}
++
++  /* ===== Profile Tab ===== */
++  .avatar-upload-box{display:flex;flex-direction:column;align-items:center;text-align:center;gap:12px}
++  .avatar-preview-lg{
++    width:104px;height:104px;border-radius:999px;overflow:hidden;
++    background:#dbeafe;border:3px solid #e0e7ff;
++    display:flex;align-items:center;justify-content:center;
++  }
++  .avatar-preview-lg img{width:100%;height:100%;object-fit:cover}
++  .form-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
++  @media(max-width:640px){.form-grid{grid-template-columns:1fr}}
++
++  .empty-state{text-align:center;padding:34px 16px;color:var(--muted);font-size:13px;border:1px dashed #cbd5e1;border-radius:12px;background:#fafcff}
++
++  /* Toast */
++  .toast{
++    position:fixed;bottom:22px;left:50%;transform:translateX(-50%);
++    background:#0f172a;color:#fff;padding:10px 18px;border-radius:10px;
++    font-size:13px;font-weight:600;box-shadow:var(--shadow-md);
++    opacity:0;pointer-events:none;transition:opacity .2s;z-index:120;
++  }
++  .toast.show{opacity:1}
++  .hidden{display:none !important}
++
++  /* Focus accessibility */
++  button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{
++    outline:2px solid var(--indigo);outline-offset:2px;
++  }
++</style>
++</head>
++<body>
++
++<!-- ===== TOP NAVIGATOR BAR (No HUB Sidebar) ===== -->
++<header class="topbar" id="topNav">
++  <div class="topbar-left">
++    <!-- Split Pill Capsule matching reference screenshot -->
++    <div class="session-pill" id="sessionPill">
++      <button type="button" class="pill-signout" id="signOutBtn" data-i18n="signOut">Sign Out</button>
++      <span class="pill-divider" aria-hidden="true"></span>
++      <div class="presence-wrap">
++        <button type="button" class="pill-presence" id="presenceBtn" aria-haspopup="true" aria-expanded="false" aria-label="Change availability status">
++          <span class="presence-dot" id="navPresenceDot" style="background:#22c55e;"></span>
++          <span id="navPresenceLabel">Idle</span>
++          <svg class="chevron-svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 8l4 4 4-4" stroke-linecap="round" stroke-linejoin="round"/></svg>
++        </button>
++        <div class="dropdown-menu" id="presenceMenu" role="menu" aria-label="Presence status options"></div>
++      </div>
++    </div>
++
++    <a href="index.html" class="hub-back" title="Return to Service Desk Hub">← <span data-i18n="backToHub">HUB</span></a>
++  </div>
++
++  <nav class="topbar-center" id="workspaceNav" aria-label="Engineer workspace sections">
++    <button type="button" class="tab-btn active" data-tab="overview" data-i18n="tabOverview">Overview</button>
++    <button type="button" class="tab-btn" data-tab="notes">
++      <span data-i18n="tabNotes">Notes &amp; To-Do</span>
++      <span class="tab-count" id="navNotesBadge">0</span>
++    </button>
++    <button type="button" class="tab-btn" data-tab="profile" data-i18n="tabProfile">Profile</button>
++  </nav>
++
++  <div class="topbar-right">
++    <div class="lang-switch" role="group" aria-label="Language switch">
++      <button type="button" id="langEnBtn" class="active">EN</button>
++      <button type="button" id="langFaBtn">فا</button>
++    </div>
++
++    <div style="position:relative;">
++      <button type="button" class="bell-btn" id="bellBtn" aria-label="Notifications" aria-expanded="false">
++        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
++          <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/>
++          <path d="M13.73 21a2 2 0 0 1-3.46 0"/>
++        </svg>
++        <span class="bell-badge" id="bellBadge"></span>
++      </button>
++      <div class="dropdown-menu right notif-popover" id="notifMenu">
++        <div class="notif-head">
++          <span data-i18n="notifications">Notifications</span>
++        </div>
++        <div id="notifList"></div>
++      </div>
++    </div>
++
++    <div style="position:relative;">
++      <button type="button" class="user-trigger" id="userMenuBtn" aria-haspopup="true" aria-expanded="false">
++        <span class="nav-avatar" id="navAvatar"></span>
++        <span class="nav-username" id="navUsername">Guest</span>
++        <svg class="chevron-svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 8l4 4 4-4" stroke-linecap="round" stroke-linejoin="round"/></svg>
++      </button>
++      <div class="dropdown-menu right" id="userDropdown" role="menu">
++        <button type="button" class="dropdown-item" data-jump-tab="profile"><span data-i18n="menuProfile">My Profile &amp; Password</span></button>
++        <button type="button" class="dropdown-item" data-jump-tab="notes"><span data-i18n="menuNotes">My Notes &amp; To-Do</span></button>
++        <a href="admin-panel.html" class="dropdown-item hidden" id="menuAdminLink" style="text-decoration:none;"><span data-i18n="menuAdmin">Admin Panel</span></a>
++        <div class="dropdown-sep"></div>
++        <button type="button" class="dropdown-item" id="menuSignOutBtn" style="color:var(--danger);"><span data-i18n="signOut">Sign Out</span></button>
++      </div>
++    </div>
++  </div>
++</header>
++
++<main class="container">
++  <!-- ===== SIGN IN GATE (shown when unauthenticated) ===== -->
++  <section class="card auth-gate hidden" id="loginGate">
++    <h1 data-i18n="loginTitle">Sign in to Engineer Dashboard</h1>
++    <p data-i18n="loginDesc">Use your Service Desk Hub account to view your team, manage notes, and update your profile.</p>
++    <div class="alert error" id="loginErr"></div>
++    <form id="loginForm">
++      <div class="field-group">
++        <label class="field-label" for="loginUsername" data-i18n="usernameLabel">Username</label>
++        <input class="input" id="loginUsername" autocomplete="username" required>
++      </div>
++      <div class="field-group">
++        <label class="field-label" for="loginPassword" data-i18n="passwordLabel">Password</label>
++        <input class="input" id="loginPassword" type="password" autocomplete="current-password" required>
++      </div>
++      <button type="submit" class="btn btn-primary" style="width:100%;" id="loginSubmitBtn" data-i18n="signInBtn">Sign In</button>
++    </form>
++  </section>
++
++  <!-- ===== MAIN WORKSPACE ===== -->
++  <div id="workspaceContent" class="hidden">
++
++    <!-- TAB 1: OVERVIEW -->
++    <section class="page-panel active" id="panel-overview">
++      <div class="card hero-card">
++        <div class="hero-identity">
++          <div class="hero-avatar" id="heroAvatar" title="Change profile photo"></div>
++          <div>
++            <h1 class="hero-name" id="heroName">—</h1>
++            <div class="hero-sub">
++              <span id="heroUsername">@—</span>
++              <span class="badge badge-role" id="heroRoleBadge">—</span>
++              <span class="badge badge-job hidden" id="heroJobBadge"></span>
++              <span class="badge badge-presence" id="heroPresenceBadge"></span>
++            </div>
++            <div class="hero-sub" id="heroPhoneWrap" style="margin-top:4px;"></div>
++          </div>
++        </div>
++
++        <div class="kpi-strip">
++          <div class="kpi-box"><b id="kpiTeams">0</b><span data-i18n="kpiTeams">My Teams</span></div>
++          <div class="kpi-box"><b id="kpiTeammates">0</b><span data-i18n="kpiTeammates">Teammates</span></div>
++          <div class="kpi-box"><b id="kpiPending">0</b><span data-i18n="kpiPending">Open Tasks</span></div>
++          <div class="kpi-box"><b id="kpiCompleted">0</b><span data-i18n="kpiCompleted">Completed</span></div>
++        </div>
++      </div>
++
++      <div class="grid-2">
++        <div class="card">
++          <div class="section-head">
++            <div>
++              <h2 data-i18n="myTeamsTitle">My Teams &amp; Teammates</h2>
++              <p data-i18n="myTeamsSub">Teams synced directly from Administration &amp; Team Management.</p>
++            </div>
++          </div>
++          <div id="teamsContainer" class="team-stack"></div>
++        </div>
++
++        <div class="card">
++          <div class="section-head">
++            <div>
++              <h2 data-i18n="quickTodoTitle">My Active Tasks</h2>
++              <p data-i18n="quickTodoSub">Quick preview from your Notes &amp; To-Do list.</p>
++            </div>
++            <button type="button" class="btn btn-light btn-sm" id="goNotesBtn" data-i18n="openAllNotes">Open All →</button>
++          </div>
++          <div id="overviewNotesContainer" class="note-list"></div>
++        </div>
++      </div>
++    </section>
++
++    <!-- TAB 2: NOTES & TO-DO -->
++    <section class="page-panel" id="panel-notes">
++      <div class="notes-layout">
++        <div class="card">
++          <div class="section-head">
++            <div>
++              <h2 id="noteFormTitle" data-i18n="addNoteTitle">New Task / Note</h2>
++              <p data-i18n="addNoteSub">Write down tasks, pick a color label, and check them off as you finish.</p>
++            </div>
++          </div>
++          <div class="alert" id="noteFormAlert"></div>
++          <form id="noteForm">
++            <input type="hidden" id="editingNoteId" value="">
++            <div class="field-group">
++              <label class="field-label" for="noteTitleInput" data-i18n="noteTitleLabel">Task / Note Title</label>
++              <input class="input" id="noteTitleInput" maxlength="200" placeholder="e.g. Follow up OOSLA ticket #4812" required>
++            </div>
++            <div class="field-group">
++              <label class="field-label" for="noteContentInput" data-i18n="noteBodyLabel">Details (optional)</label>
++              <textarea class="textarea" id="noteContentInput" maxlength="2000" placeholder="Notes, handoff context, links..."></textarea>
++            </div>
++            <div class="field-group">
++              <span class="field-label" data-i18n="noteColorLabel">Color Tag</span>
++              <div class="color-picker" id="noteColorPicker" role="radiogroup" aria-label="Note color tag"></div>
++            </div>
++            <div style="display:flex;gap:8px;">
++              <button type="submit" class="btn btn-primary" style="flex:1;" id="noteSubmitBtn" data-i18n="saveNoteBtn">Add Task</button>
++              <button type="button" class="btn btn-light hidden" id="noteCancelEditBtn" data-i18n="cancelBtn">Cancel</button>
++            </div>
++          </form>
++        </div>
++
++        <div class="card">
++          <div class="filter-bar">
++            <div class="filter-pills" id="noteStatusFilters">
++              <button type="button" class="filter-pill active" data-status="all" data-i18n="filterAll">All</button>
++              <button type="button" class="filter-pill" data-status="pending" data-i18n="filterPending">Pending</button>
++              <button type="button" class="filter-pill" data-status="completed" data-i18n="filterCompleted">Completed</button>
++            </div>
++            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
++              <div class="color-picker" id="noteColorFilter" aria-label="Filter by color"></div>
++              <input class="input" id="noteSearchInput" style="width:200px;padding:7px 11px;" placeholder="Search notes...">
++            </div>
++          </div>
++          <div id="notesListContainer" class="note-list"></div>
++        </div>
++      </div>
++    </section>
++
++    <!-- TAB 3: PROFILE -->
++    <section class="page-panel" id="panel-profile">
++      <div class="grid-profile">
++        <!-- Avatar Upload Card -->
++        <div class="card">
++          <div class="section-head">
++            <div>
++              <h2 data-i18n="avatarTitle">Profile Photo</h2>
++              <p data-i18n="avatarSub">PNG, JPG, or WEBP up to 2MB.</p>
++            </div>
++          </div>
++          <div class="alert" id="avatarAlert"></div>
++          <div class="avatar-upload-box">
++            <div class="avatar-preview-lg" id="profileAvatarPreview"></div>
++            <input type="file" id="avatarFileInput" accept="image/png,image/jpeg,image/webp" class="hidden">
++            <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
++              <button type="button" class="btn btn-primary btn-sm" id="chooseAvatarBtn" data-i18n="changePhotoBtn">Change Photo</button>
++              <button type="button" class="btn btn-light btn-sm hidden" id="removeAvatarBtn" data-i18n="removePhotoBtn">Remove</button>
++            </div>
++          </div>
++        </div>
++
++        <!-- Profile Info + Password Change -->
++        <div style="display:flex;flex-direction:column;gap:18px;">
++          <div class="card">
++            <div class="section-head">
++              <div>
++                <h2 data-i18n="profileInfoTitle">Personal &amp; Role Information</h2>
++                <p data-i18n="profileInfoSub">Position and role are synced with Administration; contact details can be updated here.</p>
++              </div>
++            </div>
++            <div class="alert" id="profileAlert"></div>
++            <form id="profileForm">
++              <div class="form-grid">
++                <div class="field-group">
++                  <label class="field-label" for="profDisplayName" data-i18n="fullNameLabel">Full Name</label>
++                  <input class="input" id="profDisplayName" maxlength="120" required>
++                </div>
++                <div class="field-group">
++                  <label class="field-label" for="profPhone" data-i18n="phoneLabel">Phone Number</label>
++                  <input class="input" id="profPhone" maxlength="30" placeholder="+98 912 000 0000">
++                </div>
++                <div class="field-group">
++                  <label class="field-label" for="profUsername" data-i18n="usernameLabel">Username</label>
++                  <input class="input" id="profUsername" readonly>
++                </div>
++                <div class="field-group">
++                  <label class="field-label" for="profJobTitle" data-i18n="jobTitleLabel">Position / Job Title</label>
++                  <input class="input" id="profJobTitle" readonly>
++                </div>
++                <div class="field-group">
++                  <label class="field-label" for="profRole" data-i18n="roleLabel">System Role</label>
++                  <input class="input" id="profRole" readonly>
++                </div>
++              </div>
++              <button type="submit" class="btn btn-primary" id="saveProfileBtn" data-i18n="saveProfileBtn">Save Profile</button>
++            </form>
++          </div>
++
++          <div class="card">
++            <div class="section-head">
++              <div>
++                <h2 data-i18n="passwordTitle">Change Password</h2>
++                <p data-i18n="passwordSub">You must verify your current password before setting a new one.</p>
++              </div>
++            </div>
++            <div class="alert" id="passwordAlert"></div>
++            <form id="passwordForm">
++              <div class="field-group">
++                <label class="field-label" for="curPassword" data-i18n="currentPasswordLabel">Current Password</label>
++                <input class="input" id="curPassword" type="password" autocomplete="current-password" required>
++              </div>
++              <div class="form-grid">
++                <div class="field-group">
++                  <label class="field-label" for="newPassword" data-i18n="newPasswordLabel">New Password (8+ chars)</label>
++                  <input class="input" id="newPassword" type="password" autocomplete="new-password" minlength="8" required>
++                </div>
++                <div class="field-group">
++                  <label class="field-label" for="confirmPassword" data-i18n="confirmPasswordLabel">Confirm New Password</label>
++                  <input class="input" id="confirmPassword" type="password" autocomplete="new-password" minlength="8" required>
++                </div>
++              </div>
++              <button type="submit" class="btn btn-primary" id="savePasswordBtn" data-i18n="updatePasswordBtn">Update Password</button>
++            </form>
++          </div>
++        </div>
++      </div>
++    </section>
++  </div>
++</main>
++
++<div class="toast" id="toast" role="status" aria-live="polite"></div>
++
++<script src="engineer-logic.js"></script>
++<script>
++const LS_TOKEN = 'sdhub_api_token';
++const LS_BASE = 'sdhub_api_base';
++const LS_LANG = 'sdhub_lang';
++
++const I18N = {
++  en: {
++    signOut:'Sign Out', backToHub:'HUB', tabOverview:'Overview', tabNotes:'Notes & To-Do', tabProfile:'Profile',
++    notifications:'Notifications', menuProfile:'My Profile & Password', menuNotes:'My Notes & To-Do', menuAdmin:'Admin Panel',
++    loginTitle:'Sign in to Engineer Dashboard', loginDesc:'Use your Service Desk Hub account to view your team, manage notes, and update your profile.',
++    usernameLabel:'Username', passwordLabel:'Password', signInBtn:'Sign In',
++    kpiTeams:'My Teams', kpiTeammates:'Teammates', kpiPending:'Open Tasks', kpiCompleted:'Completed',
++    myTeamsTitle:'My Teams & Teammates', myTeamsSub:'Teams synced directly from Administration & Team Management.',
++    quickTodoTitle:'My Active Tasks', quickTodoSub:'Quick preview from your Notes & To-Do list.', openAllNotes:'Open All →',
++    addNoteTitle:'New Task / Note', editNoteTitle:'Edit Task / Note',
++    addNoteSub:'Write down tasks, pick a color label, and check them off as you finish.',
++    noteTitleLabel:'Task / Note Title', noteBodyLabel:'Details (optional)', noteColorLabel:'Color Tag',
++    saveNoteBtn:'Add Task', updateNoteBtn:'Save Changes', cancelBtn:'Cancel',
++    filterAll:'All', filterPending:'Pending', filterCompleted:'Completed',
++    avatarTitle:'Profile Photo', avatarSub:'PNG, JPG, or WEBP up to 2MB.', changePhotoBtn:'Change Photo', removePhotoBtn:'Remove',
++    profileInfoTitle:'Personal & Role Information',
++    profileInfoSub:'Position and role are synced with Administration; contact details can be updated here.',
++    fullNameLabel:'Full Name', phoneLabel:'Phone Number', jobTitleLabel:'Position / Job Title', roleLabel:'System Role',
++    saveProfileBtn:'Save Profile',
++    passwordTitle:'Change Password', passwordSub:'You must verify your current password before setting a new one.',
++    currentPasswordLabel:'Current Password', newPasswordLabel:'New Password (8+ chars)', confirmPasswordLabel:'Confirm New Password',
++    updatePasswordBtn:'Update Password',
++    noTeams:'You are not assigned to any team yet. Ask an administrator to link your account in Admin Panel → Users & Teams.',
++    noNotes:'No tasks or notes match your filter.',
++    noPending:'No open tasks! Add one from Notes & To-Do.',
++    supervisor:'Supervisor', you:'You', notAssigned:'Not set in Admin',
++  },
++  fa: {
++    signOut:'خروج', backToHub:'هاب', tabOverview:'نمای کلی', tabNotes:'یادداشت‌ها و تسک‌ها', tabProfile:'پروفایل',
++    notifications:'اعلان‌ها', menuProfile:'پروفایل و تغییر رمز', menuNotes:'یادداشت‌ها و کارها', menuAdmin:'پنل ادمین',
++    loginTitle:'ورود به داشبورد مهندس', loginDesc:'با حساب Service Desk Hub وارد شوید تا تیم‌ها، تسک‌ها و پروفایل خود را مدیریت کنید.',
++    usernameLabel:'نام کاربری', passwordLabel:'رمز عبور', signInBtn:'ورود',
++    kpiTeams:'تیم‌های من', kpiTeammates:'هم‌تیمی‌ها', kpiPending:'تسک‌های باز', kpiCompleted:'تکمیل‌شده',
++    myTeamsTitle:'تیم‌ها و هم‌تیمی‌های من', myTeamsSub:'همگام‌سازی مستقیم با بخش مدیریت تیم‌ها در پنل ادمین.',
++    quickTodoTitle:'تسک‌های فعال من', quickTodoSub:'نمای سریع از لیست کارها و یادداشت‌ها.', openAllNotes:'مشاهده همه ←',
++    addNoteTitle:'ثبت تسک / یادداشت جدید', editNoteTitle:'ویرایش تسک / یادداشت',
++    addNoteSub:'کارهای خود را بنویسید، برچسب رنگی بزنید و پس از انجام تیک بزنید.',
++    noteTitleLabel:'عنوان تسک / یادداشت', noteBodyLabel:'توضیحات (اختیاری)', noteColorLabel:'برچسب رنگی',
++    saveNoteBtn:'افزودن تسک', updateNoteBtn:'ذخیره تغییرات', cancelBtn:'انصراف',
++    filterAll:'همه', filterPending:'در حال انجام', filterCompleted:'انجام‌شده',
++    avatarTitle:'عکس پروفایل', avatarSub:'فرمت PNG، JPG یا WEBP حداکثر ۲ مگابایت.', changePhotoBtn:'تغییر عکس', removePhotoBtn:'حذف عکس',
++    profileInfoTitle:'اطلاعات فردی و سمت سازمانی',
++    profileInfoSub:'سمت و نقش از پنل ادمین تنظیم می‌شود؛ نام و شماره تماس از اینجا قابل ویرایش است.',
++    fullNameLabel:'نام و نام خانوادگی', phoneLabel:'شماره تلفن', jobTitleLabel:'سمت سازمانی', roleLabel:'نقش سیستم',
++    saveProfileBtn:'ذخیره پروفایل',
++    passwordTitle:'تغییر رمز عبور', passwordSub:'برای تعیین رمز جدید، وارد کردن رمز فعلی الزامی است.',
++    currentPasswordLabel:'رمز عبور فعلی', newPasswordLabel:'رمز عبور جدید (حداقل ۸ کاراکتر)', confirmPasswordLabel:'تکرار رمز عبور جدید',
++    updatePasswordBtn:'به‌روزرسانی رمز',
++    noTeams:'هنوز به تیمی متصل نشده‌اید. از ادمین بخواهید در پنل ادمین حساب شما را به تیم اضافه کند.',
++    noNotes:'هیچ تسک یا یادداشتی با این فیلتر پیدا نشد.',
++    noPending:'تسک بازی وجود ندارد! از بخش یادداشت‌ها اضافه کنید.',
++    supervisor:'سوپروایزر', you:'شما', notAssigned:'تنظیم‌نشده در پنل ادمین',
++  }
++};
++
++const ROLE_LABELS = {
++  admin: { en: 'Admin', fa: 'ادمین' },
++  team_leader: { en: 'Team Leader', fa: 'تیم‌لیدر' },
++  supervisor: { en: 'Supervisor', fa: 'سوپروایزر' },
++  agent: { en: 'Engineer / Agent', fa: 'مهندس / ایجنت' },
++};
++
++let currentLang = localStorage.getItem(LS_LANG) === 'fa' ? 'fa' : 'en';
++let overviewData = null;
++let allNotes = [];
++let selectedNoteColor = 'indigo';
++let noteStatusFilter = 'all';
++let noteColorFilter = '';
++let noteSearchQuery = '';
++let activeTab = 'overview';
++
++function t(k){ return (I18N[currentLang] && I18N[currentLang][k]) || I18N.en[k] || k; }
++function esc(s){ return String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
++function apiBase(){ return localStorage.getItem(LS_BASE) || window.location.origin; }
++
++function getTokenObj(){
++  try{
++    const raw = localStorage.getItem(LS_TOKEN);
++    if(!raw) return null;
++    const obj = JSON.parse(raw);
++    if(obj.exp && Date.now() > obj.exp){ localStorage.removeItem(LS_TOKEN); return null; }
++    return obj;
++  }catch{ return null; }
++}
++
++function saveTokenObj(token, user){
++  localStorage.setItem(LS_TOKEN, JSON.stringify({
++    token,
++    username: user.displayName || user.username,
++    role: user.role,
++    exp: Date.now() + 11 * 60 * 60 * 1000
++  }));
++}
++
++function clearSession(){
++  localStorage.removeItem(LS_TOKEN);
++}
++
++async function api(path, opts={}){
++  const tok = getTokenObj();
++  const isFormData = opts.body instanceof FormData;
++  const headers = {
++    ...(isFormData ? {} : {'Content-Type':'application/json'}),
++    ...(tok ? {'Authorization':'Bearer ' + tok.token} : {}),
++    ...(opts.headers || {})
++  };
++  const res = await fetch(apiBase() + path, { ...opts, headers });
++  if(res.status === 204) return null;
++  const data = await res.json().catch(() => ({}));
++  if(!res.ok){
++    if(res.status === 401 && path !== '/api/auth/login'){
++      clearSession();
++      showGate();
++    }
++    throw new Error(data.error || data.detail || ('HTTP ' + res.status));
++  }
++  return data;
++}
++
++function toast(msg){
++  const el = document.getElementById('toast');
++  el.textContent = msg;
++  el.classList.add('show');
++  clearTimeout(window.__toastTimer);
++  window.__toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
++}
++
++function showAlert(id, msg, type){
++  const el = document.getElementById(id);
++  if(!el) return;
++  if(!msg){ el.className = 'alert'; el.textContent = ''; return; }
++  el.className = 'alert show ' + type;
++  el.textContent = msg;
++}
++
++function headsetSvg(size){
++  return `<svg width="${size}" height="${size}" viewBox="0 0 36 36" fill="none" aria-hidden="true">
++    <circle cx="18" cy="18" r="18" fill="#BAE6FD"/>
++    <circle cx="18" cy="14" r="5.5" fill="#FDE68A"/>
++    <path d="M9 31c1-5.2 4.5-8 9-8s8 2.8 9 8" fill="#1E293B"/>
++    <path d="M11 14a7 7 0 0 1 14 0" stroke="#1E3A8A" stroke-width="2.2" stroke-linecap="round"/>
++    <rect x="9.5" y="12.5" width="2.5" height="5" rx="1.2" fill="#1E3A8A"/>
++    <rect x="24" y="12.5" width="2.5" height="5" rx="1.2" fill="#1E3A8A"/>
++    <path d="M25.5 17.5c0 2.2-1.8 3.5-4.5 3.5h-2" stroke="#1E3A8A" stroke-width="1.6" stroke-linecap="round"/>
++  </svg>`;
++}
++
++function initials(name){
++  const parts = String(name || '?').trim().split(/\s+/).filter(Boolean);
++  return parts.length > 1 ? (parts[0][0] + parts[1][0]).toUpperCase() : parts[0].slice(0,2).toUpperCase();
++}
++
++function avatarHtml(avatarUrl, name, sizePx){
++  if(avatarUrl){
++    const src = avatarUrl.startsWith('http') ? avatarUrl : (apiBase() + avatarUrl);
++    return `<img src="${esc(src)}" alt="${esc(name)}">`;
++  }
++  return headsetSvg(sizePx);
++}
++
++function presenceLabel(status){
++  const meta = EngineerLogic.getPresenceMeta(status);
++  return currentLang === 'fa' ? meta.labelFa : meta.labelEn;
++}
++
++function roleLabel(role){
++  const entry = ROLE_LABELS[role];
++  return entry ? (entry[currentLang] || entry.en) : (role || '—');
++}
++
++function applyI18n(){
++  document.documentElement.lang = currentLang;
++  document.documentElement.dir = currentLang === 'fa' ? 'rtl' : 'ltr';
++  document.getElementById('langEnBtn').classList.toggle('active', currentLang === 'en');
++  document.getElementById('langFaBtn').classList.toggle('active', currentLang === 'fa');
++  document.querySelectorAll('[data-i18n]').forEach(el => {
++    el.textContent = t(el.getAttribute('data-i18n'));
++  });
++  document.getElementById('noteSearchInput').placeholder = currentLang === 'fa' ? 'جستجو در تسک‌ها...' : 'Search notes...';
++  if(overviewData){
++    renderTopbarProfile();
++    renderOverview();
++    renderProfileForm();
++    renderNotes();
++  }
++}
++
++/* ===== Dropdowns & Navigation ===== */
++function closeAllMenus(){
++  document.querySelectorAll('.dropdown-menu').forEach(m => m.classList.remove('show'));
++  document.getElementById('presenceBtn').setAttribute('aria-expanded','false');
++  document.getElementById('bellBtn').setAttribute('aria-expanded','false');
++  document.getElementById('userMenuBtn').setAttribute('aria-expanded','false');
++}
++
++document.addEventListener('click', (e) => {
++  if(!e.target.closest('.presence-wrap') && !e.target.closest('.topbar-right')){
++    closeAllMenus();
++  }
++});
++
++function switchTab(tab){
++  activeTab = tab;
++  document.querySelectorAll('#workspaceNav .tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
++  document.querySelectorAll('.page-panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + tab));
++}
++
++document.querySelectorAll('#workspaceNav .tab-btn').forEach(btn => {
++  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
++});
++document.getElementById('goNotesBtn').addEventListener('click', () => switchTab('notes'));
++document.getElementById('heroAvatar').addEventListener('click', () => switchTab('profile'));
++
++document.querySelectorAll('[data-jump-tab]').forEach(btn => {
++  btn.addEventListener('click', () => {
++    closeAllMenus();
++    switchTab(btn.dataset.jumpTab);
++  });
++});
++
++document.getElementById('presenceBtn').addEventListener('click', (e) => {
++  e.stopPropagation();
++  const menu = document.getElementById('presenceMenu');
++  const open = !menu.classList.contains('show');
++  closeAllMenus();
++  if(open){
++    menu.classList.add('show');
++    e.currentTarget.setAttribute('aria-expanded','true');
++  }
++});
++
++document.getElementById('bellBtn').addEventListener('click', (e) => {
++  e.stopPropagation();
++  const menu = document.getElementById('notifMenu');
++  const open = !menu.classList.contains('show');
++  closeAllMenus();
++  if(open){
++    menu.classList.add('show');
++    e.currentTarget.setAttribute('aria-expanded','true');
++  }
++});
++
++document.getElementById('userMenuBtn').addEventListener('click', (e) => {
++  e.stopPropagation();
++  const menu = document.getElementById('userDropdown');
++  const open = !menu.classList.contains('show');
++  closeAllMenus();
++  if(open){
++    menu.classList.add('show');
++    e.currentTarget.setAttribute('aria-expanded','true');
++  }
++});
++
++function handleSignOut(){
++  clearSession();
++  overviewData = null;
++  allNotes = [];
++  closeAllMenus();
++  showGate();
++  toast(currentLang === 'fa' ? 'از حساب خود خارج شدید' : 'Signed out');
++}
++document.getElementById('signOutBtn').addEventListener('click', handleSignOut);
++document.getElementById('menuSignOutBtn').addEventListener('click', handleSignOut);
++
++document.getElementById('langEnBtn').addEventListener('click', () => {
++  currentLang = 'en';
++  localStorage.setItem(LS_LANG, 'en');
++  applyI18n();
++});
++document.getElementById('langFaBtn').addEventListener('click', () => {
++  currentLang = 'fa';
++  localStorage.setItem(LS_LANG, 'fa');
++  applyI18n();
++});
++
++/* ===== Presence Menu & Topbar Render ===== */
++function renderTopbarProfile(){
++  const p = overviewData?.profile;
++  if(!p) return;
++  const meta = EngineerLogic.getPresenceMeta(p.presenceStatus);
++  document.getElementById('navPresenceDot').style.background = meta.dot;
++  document.getElementById('navPresenceLabel').textContent = presenceLabel(p.presenceStatus);
++  document.getElementById('navUsername').textContent = p.username || p.displayName;
++  document.getElementById('navAvatar').innerHTML = avatarHtml(p.avatarUrl, p.displayName || p.username, 34);
++  document.getElementById('menuAdminLink').classList.toggle('hidden', !['admin','team_leader','supervisor'].includes(p.role));
++
++  const statuses = ['online', 'idle', 'busy', 'away'];
++  document.getElementById('presenceMenu').innerHTML = statuses.map(st => {
++    const m = EngineerLogic.getPresenceMeta(st);
++    const active = p.presenceStatus === st;
++    return `<button type="button" class="dropdown-item ${active ? 'active' : ''}" data-set-presence="${st}" role="menuitem">
++      <span class="dropdown-item-left">
++        <span class="presence-dot" style="background:${m.dot};"></span>
++        <span>${esc(presenceLabel(st))}</span>
++      </span>
++      ${active ? '<span>✓</span>' : ''}
++    </button>`;
++  }).join('');
++
++  document.querySelectorAll('[data-set-presence]').forEach(btn => {
++    btn.addEventListener('click', async () => {
++      const nextStatus = btn.dataset.setPresence;
++      closeAllMenus();
++      try{
++        const res = await api('/api/engineer/presence', {
++          method: 'PATCH',
++          body: JSON.stringify({ status: nextStatus })
++        });
++        overviewData.profile.presenceStatus = res.presenceStatus;
++        renderTopbarProfile();
++        renderOverview();
++        toast((currentLang === 'fa' ? 'وضعیت تغییر کرد: ' : 'Status updated: ') + presenceLabel(res.presenceStatus));
++      }catch(err){
++        toast(err.message);
++      }
++    });
++  });
++
++  renderNotifications();
++}
++
++function renderNotifications(){
++  const stats = EngineerLogic.computeNoteStats(allNotes);
++  const teamsCount = (overviewData?.teams || []).length;
++  const items = [];
++  if(stats.pending > 0){
++    items.push(currentLang === 'fa'
++      ? `شما ${stats.pending} تسک باز در لیست یادداشت‌ها دارید.`
++      : `You have ${stats.pending} open task(s) in your Notes & To-Do list.`);
++  }
++  if(teamsCount > 0){
++    items.push(currentLang === 'fa'
++      ? `عضو ${teamsCount} تیم فعال در سرویس دسک هستید.`
++      : `Assigned to ${teamsCount} active Service Desk team(s).`);
++  } else {
++    items.push(currentLang === 'fa'
++      ? 'حساب شما هنوز به تیمی متصل نشده است.'
++      : 'Your account is not assigned to a team yet.');
++  }
++  if(!overviewData?.profile?.phone){
++    items.push(currentLang === 'fa'
++      ? 'شماره تلفن در پروفایل ثبت نشده است.'
++      : 'Add your phone number in Profile so teammates can reach you.');
++  }
++  document.getElementById('bellBadge').classList.toggle('show', stats.pending > 0);
++  document.getElementById('notifList').innerHTML = items.map(msg => `<div class="notif-row">${esc(msg)}</div>`).join('');
++}
++
++/* ===== Overview Render ===== */
++function renderOverview(){
++  const p = overviewData.profile;
++  const teams = overviewData.teams || [];
++  const stats = EngineerLogic.computeNoteStats(allNotes);
++  const meta = EngineerLogic.getPresenceMeta(p.presenceStatus);
++
++  document.getElementById('heroAvatar').innerHTML = avatarHtml(p.avatarUrl, p.displayName || p.username, 68);
++  document.getElementById('heroName').textContent = p.displayName || p.username;
++  document.getElementById('heroUsername').textContent = '@' + p.username;
++  document.getElementById('heroRoleBadge').textContent = roleLabel(p.role);
++
++  const jobBadge = document.getElementById('heroJobBadge');
++  if(p.jobTitle){
++    jobBadge.textContent = p.jobTitle;
++    jobBadge.classList.remove('hidden');
++  } else {
++    jobBadge.classList.add('hidden');
++  }
++
++  const presBadge = document.getElementById('heroPresenceBadge');
++  presBadge.style.background = meta.bg;
++  presBadge.style.color = meta.text;
++  presBadge.innerHTML = `<span class="presence-dot" style="background:${meta.dot};"></span> ${esc(presenceLabel(p.presenceStatus))}`;
++
++  document.getElementById('heroPhoneWrap').innerHTML = p.phone
++    ? `<span>📞 ${esc(p.phone)}</span>`
++    : `<span style="color:var(--muted);">📞 ${esc(currentLang === 'fa' ? 'شماره تلفن ثبت نشده' : 'No phone number set')}</span>`;
++
++  const uniqueTeammates = new Set();
++  teams.forEach(team => (team.members || []).forEach(m => uniqueTeammates.add(m.memberId)));
++
++  document.getElementById('kpiTeams').textContent = teams.length;
++  document.getElementById('kpiTeammates').textContent = uniqueTeammates.size;
++  document.getElementById('kpiPending').textContent = stats.pending;
++  document.getElementById('kpiCompleted').textContent = stats.completed;
++  document.getElementById('navNotesBadge').textContent = stats.pending;
++
++  const teamsEl = document.getElementById('teamsContainer');
++  if(!teams.length){
++    teamsEl.innerHTML = `<div class="empty-state">${esc(t('noTeams'))}</div>`;
++  } else {
++    teamsEl.innerHTML = teams.map(team => {
++      const sup = team.supervisor;
++      const supMeta = sup ? EngineerLogic.getPresenceMeta(sup.presenceStatus) : null;
++      const supHtml = sup
++        ? `<div class="supervisor-chip">
++            <span class="presence-dot" style="background:${supMeta.dot};"></span>
++            <span>${esc(t('supervisor'))}: <b>${esc(sup.displayName || sup.username)}</b>${sup.jobTitle ? ` · ${esc(sup.jobTitle)}` : ''}</span>
++          </div>`
++        : `<div class="supervisor-chip">${esc(t('supervisor'))}: —</div>`;
++
++      const membersHtml = (team.members || []).map(m => {
++        const pm = EngineerLogic.getPresenceMeta(m.presenceStatus);
++        const avatarInner = m.avatarUrl
++          ? `<img src="${esc(m.avatarUrl.startsWith('http') ? m.avatarUrl : apiBase() + m.avatarUrl)}" alt="${esc(m.fullName)}">`
++          : esc(initials(m.fullName));
++        return `<div class="member-card ${m.isMe ? 'is-me' : ''}">
++          <div class="mini-avatar">${avatarInner}</div>
++          <div class="member-info">
++            <div class="member-name">
++              <span>${esc(m.fullName)}</span>
++              ${m.isMe ? `<span class="you-tag">${esc(t('you'))}</span>` : ''}
++            </div>
++            <div class="member-meta">
++              ${esc(m.jobTitle || roleLabel(m.role || 'agent'))}${m.phone ? ' · ' + esc(m.phone) : ''}
++            </div>
++            <div class="member-meta" style="display:flex;align-items:center;gap:5px;margin-top:4px;color:${pm.text};font-weight:700;">
++              <span class="presence-dot" style="background:${pm.dot};width:7px;height:7px;"></span>
++              <span>${esc(presenceLabel(m.presenceStatus))}</span>
++            </div>
++          </div>
++        </div>`;
++      }).join('');
++
++      return `<div class="team-box">
++        <div class="team-top">
++          <div>
++            <h3 class="team-title">${esc(team.name)}</h3>
++            ${team.description ? `<p class="team-desc">${esc(team.description)}</p>` : ''}
++          </div>
++          ${supHtml}
++        </div>
++        <div class="members-grid">${membersHtml}</div>
++      </div>`;
++    }).join('');
++  }
++
++  const pendingNotes = allNotes.filter(n => !n.isCompleted).slice(0, 5);
++  const previewEl = document.getElementById('overviewNotesContainer');
++  if(!pendingNotes.length){
++    previewEl.innerHTML = `<div class="empty-state">${esc(t('noPending'))}</div>`;
++  } else {
++    previewEl.innerHTML = pendingNotes.map(n => {
++      const c = EngineerLogic.getNoteColorMeta(n.color);
++      return `<div class="note-card" style="border-inline-start-color:${c.accent};">
++        <input type="checkbox" class="note-check" data-quick-toggle="${n.id}" aria-label="Mark task ${esc(n.title)} complete">
++        <div class="note-body">
++          <p class="note-title">${esc(n.title)}</p>
++          ${n.content ? `<p class="note-desc">${esc(n.content)}</p>` : ''}
++        </div>
++        <span class="note-tag" style="background:${c.bg};color:${c.text};border:1px solid ${c.border};">${esc(currentLang === 'fa' ? c.nameFa : c.nameEn)}</span>
++      </div>`;
++    }).join('');
++    previewEl.querySelectorAll('[data-quick-toggle]').forEach(cb => {
++      cb.addEventListener('change', () => toggleNoteComplete(Number(cb.dataset.quickToggle), cb.checked));
++    });
++  }
++}
++
++/* ===== Notes & To-Do List ===== */
++function renderColorPickers(){
++  const keys = Object.keys(EngineerLogic.NOTE_COLORS);
++  document.getElementById('noteColorPicker').innerHTML = keys.map(k => {
++    const c = EngineerLogic.NOTE_COLORS[k];
++    return `<button type="button" class="color-swatch ${selectedNoteColor === k ? 'selected' : ''}"
++      style="background:${c.accent};" data-pick-color="${k}"
++      aria-label="Select ${c.nameEn} color" title="${c.nameEn}"></button>`;
++  }).join('');
++
++  document.querySelectorAll('[data-pick-color]').forEach(btn => {
++    btn.addEventListener('click', () => {
++      selectedNoteColor = btn.dataset.pickColor;
++      renderColorPickers();
++    });
++  });
++
++  document.getElementById('noteColorFilter').innerHTML =
++    `<button type="button" class="filter-pill ${noteColorFilter === '' ? 'active' : ''}" data-filter-color="">${currentLang === 'fa' ? 'همه رنگ‌ها' : 'All Colors'}</button>` +
++    keys.map(k => {
++      const c = EngineerLogic.NOTE_COLORS[k];
++      return `<button type="button" class="color-swatch ${noteColorFilter === k ? 'selected' : ''}"
++        style="background:${c.accent};width:22px;height:22px;" data-filter-color="${k}"
++        aria-label="Filter ${c.nameEn}" title="${c.nameEn}"></button>`;
++    }).join('');
++
++  document.querySelectorAll('[data-filter-color]').forEach(btn => {
++    btn.addEventListener('click', () => {
++      noteColorFilter = btn.dataset.filterColor;
++      renderColorPickers();
++      renderNotes();
++    });
++  });
++}
++
++function renderNotes(){
++  const filtered = EngineerLogic.filterNotes(allNotes, {
++    status: noteStatusFilter,
++    color: noteColorFilter,
++    query: noteSearchQuery,
++  });
++
++  const stats = EngineerLogic.computeNoteStats(allNotes);
++  document.getElementById('navNotesBadge').textContent = stats.pending;
++  document.getElementById('kpiPending').textContent = stats.pending;
++  document.getElementById('kpiCompleted').textContent = stats.completed;
++
++  const listEl = document.getElementById('notesListContainer');
++  if(!filtered.length){
++    listEl.innerHTML = `<div class="empty-state">${esc(t('noNotes'))}</div>`;
++    return;
++  }
++
++  const colorKeys = Object.keys(EngineerLogic.NOTE_COLORS);
++  listEl.innerHTML = filtered.map(n => {
++    const c = EngineerLogic.getNoteColorMeta(n.color);
++    const colorDots = colorKeys.map(ck => {
++      const cm = EngineerLogic.NOTE_COLORS[ck];
++      return `<button type="button" class="mini-dot-btn ${n.color === ck ? 'active' : ''}"
++        style="background:${cm.accent};" data-recolor-id="${n.id}" data-recolor-val="${ck}"
++        aria-label="Change color of ${esc(n.title)} to ${cm.nameEn}" title="${cm.nameEn}"></button>`;
++    }).join('');
++
++    return `<div class="note-card ${n.isCompleted ? 'completed' : ''}" style="border-inline-start-color:${c.accent};background:${n.isCompleted ? '#fafbfc' : '#ffffff'};">
++      <input type="checkbox" class="note-check" ${n.isCompleted ? 'checked' : ''} data-toggle-note="${n.id}" aria-label="Toggle ${esc(n.title)}">
++      <div class="note-body">
++        <p class="note-title">${esc(n.title)}</p>
++        ${n.content ? `<p class="note-desc">${esc(n.content)}</p>` : ''}
++        <div class="note-footer">
++          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
++            <span class="note-tag" style="background:${c.bg};color:${c.text};border:1px solid ${c.border};">${esc(currentLang === 'fa' ? c.nameFa : c.nameEn)}</span>
++            <div style="display:inline-flex;align-items:center;gap:5px;">${colorDots}</div>
++          </div>
++          <div class="note-actions">
++            <button type="button" class="btn btn-light btn-sm" data-edit-note="${n.id}">${currentLang === 'fa' ? 'ویرایش' : 'Edit'}</button>
++            <button type="button" class="btn btn-danger btn-sm" data-delete-note="${n.id}">${currentLang === 'fa' ? 'حذف' : 'Delete'}</button>
++          </div>
++        </div>
++      </div>
++    </div>`;
++  }).join('');
++
++  listEl.querySelectorAll('[data-toggle-note]').forEach(cb => {
++    cb.addEventListener('change', () => toggleNoteComplete(Number(cb.dataset.toggleNote), cb.checked));
++  });
++  listEl.querySelectorAll('[data-recolor-id]').forEach(btn => {
++    btn.addEventListener('click', () => recolorNote(Number(btn.dataset.recolorId), btn.dataset.recolorVal));
++  });
++  listEl.querySelectorAll('[data-edit-note]').forEach(btn => {
++    btn.addEventListener('click', () => startEditNote(Number(btn.dataset.editNote)));
++  });
++  listEl.querySelectorAll('[data-delete-note]').forEach(btn => {
++    btn.addEventListener('click', () => deleteNote(Number(btn.dataset.deleteNote)));
++  });
++}
++
++async function toggleNoteComplete(id, isCompleted){
++  try{
++    const updated = await api('/api/engineer/notes/' + id, {
++      method: 'PATCH',
++      body: JSON.stringify({ isCompleted })
++    });
++    allNotes = allNotes.map(n => n.id === id ? updated : n);
++    renderOverview();
++    renderNotes();
++    renderNotifications();
++  }catch(err){
++    toast(err.message);
++  }
++}
++
++async function recolorNote(id, color){
++  try{
++    const updated = await api('/api/engineer/notes/' + id, {
++      method: 'PATCH',
++      body: JSON.stringify({ color })
++    });
++    allNotes = allNotes.map(n => n.id === id ? updated : n);
++    renderOverview();
++    renderNotes();
++  }catch(err){
++    toast(err.message);
++  }
++}
++
++function startEditNote(id){
++  const n = allNotes.find(x => x.id === id);
++  if(!n) return;
++  document.getElementById('editingNoteId').value = String(n.id);
++  document.getElementById('noteTitleInput').value = n.title;
++  document.getElementById('noteContentInput').value = n.content || '';
++  selectedNoteColor = n.color || 'indigo';
++  renderColorPickers();
++  document.getElementById('noteFormTitle').textContent = t('editNoteTitle');
++  document.getElementById('noteSubmitBtn').textContent = t('updateNoteBtn');
++  document.getElementById('noteCancelEditBtn').classList.remove('hidden');
++  document.getElementById('noteTitleInput').focus();
++}
++
++function resetNoteForm(){
++  document.getElementById('editingNoteId').value = '';
++  document.getElementById('noteTitleInput').value = '';
++  document.getElementById('noteContentInput').value = '';
++  selectedNoteColor = 'indigo';
++  renderColorPickers();
++  document.getElementById('noteFormTitle').textContent = t('addNoteTitle');
++  document.getElementById('noteSubmitBtn').textContent = t('saveNoteBtn');
++  document.getElementById('noteCancelEditBtn').classList.add('hidden');
++  showAlert('noteFormAlert', '');
++}
++
++document.getElementById('noteCancelEditBtn').addEventListener('click', resetNoteForm);
++
++document.getElementById('noteForm').addEventListener('submit', async (e) => {
++  e.preventDefault();
++  showAlert('noteFormAlert', '');
++  const editingId = document.getElementById('editingNoteId').value;
++  const title = document.getElementById('noteTitleInput').value.trim();
++  const content = document.getElementById('noteContentInput').value.trim();
++  if(!title){
++    showAlert('noteFormAlert', 'Task title is required.', 'error');
++    return;
++  }
++  try{
++    if(editingId){
++      const updated = await api('/api/engineer/notes/' + editingId, {
++        method: 'PATCH',
++        body: JSON.stringify({ title, content, color: selectedNoteColor })
++      });
++      allNotes = allNotes.map(n => n.id === Number(editingId) ? updated : n);
++      toast(currentLang === 'fa' ? 'یادداشت به‌روزرسانی شد' : 'Task updated');
++    } else {
++      const created = await api('/api/engineer/notes', {
++        method: 'POST',
++        body: JSON.stringify({ title, content, color: selectedNoteColor })
++      });
++      allNotes.unshift(created);
++      toast(currentLang === 'fa' ? 'تسک اضافه شد' : 'Task added');
++    }
++    resetNoteForm();
++    renderOverview();
++    renderNotes();
++    renderNotifications();
++  }catch(err){
++    showAlert('noteFormAlert', err.message, 'error');
++  }
++});
++
++async function deleteNote(id){
++  try{
++    await api('/api/engineer/notes/' + id, { method: 'DELETE' });
++    allNotes = allNotes.filter(n => n.id !== id);
++    if(document.getElementById('editingNoteId').value === String(id)) resetNoteForm();
++    renderOverview();
++    renderNotes();
++    renderNotifications();
++    toast(currentLang === 'fa' ? 'تسک حذف شد' : 'Task deleted');
++  }catch(err){
++    toast(err.message);
++  }
++}
++
++document.querySelectorAll('#noteStatusFilters .filter-pill').forEach(btn => {
++  btn.addEventListener('click', () => {
++    noteStatusFilter = btn.dataset.status;
++    document.querySelectorAll('#noteStatusFilters .filter-pill').forEach(b => b.classList.toggle('active', b === btn));
++    renderNotes();
++  });
++});
++document.getElementById('noteSearchInput').addEventListener('input', (e) => {
++  noteSearchQuery = e.target.value;
++  renderNotes();
++});
++
++/* ===== Profile, Avatar & Password ===== */
++function renderProfileForm(){
++  const p = overviewData?.profile;
++  if(!p) return;
++  document.getElementById('profileAvatarPreview').innerHTML = avatarHtml(p.avatarUrl, p.displayName || p.username, 104);
++  document.getElementById('removeAvatarBtn').classList.toggle('hidden', !p.avatarUrl);
++  document.getElementById('profDisplayName').value = p.displayName || '';
++  document.getElementById('profPhone').value = p.phone || '';
++  document.getElementById('profUsername').value = p.username || '';
++  document.getElementById('profJobTitle').value = p.jobTitle || t('notAssigned');
++  document.getElementById('profRole').value = roleLabel(p.role);
++}
++
++document.getElementById('chooseAvatarBtn').addEventListener('click', () => {
++  document.getElementById('avatarFileInput').click();
++});
++
++document.getElementById('avatarFileInput').addEventListener('change', async (e) => {
++  const file = e.target.files?.[0];
++  e.target.value = '';
++  if(!file) return;
++  showAlert('avatarAlert', '');
++  if(file.size > 2 * 1024 * 1024){
++    showAlert('avatarAlert', 'Image must be 2MB or smaller.', 'error');
++    return;
++  }
++  const fd = new FormData();
++  fd.append('file', file);
++  try{
++    const res = await api('/api/engineer/profile/avatar', { method: 'POST', body: fd });
++    overviewData.profile.avatarUrl = res.avatarUrl;
++    renderTopbarProfile();
++    renderOverview();
++    renderProfileForm();
++    showAlert('avatarAlert', currentLang === 'fa' ? 'عکس پروفایل به‌روزرسانی شد.' : 'Profile photo updated.', 'success');
++  }catch(err){
++    showAlert('avatarAlert', err.message, 'error');
++  }
++});
++
++document.getElementById('removeAvatarBtn').addEventListener('click', async () => {
++  showAlert('avatarAlert', '');
++  try{
++    await api('/api/engineer/profile/avatar', { method: 'DELETE' });
++    overviewData.profile.avatarUrl = null;
++    renderTopbarProfile();
++    renderOverview();
++    renderProfileForm();
++    showAlert('avatarAlert', currentLang === 'fa' ? 'عکس پروفایل حذف شد.' : 'Profile photo removed.', 'success');
++  }catch(err){
++    showAlert('avatarAlert', err.message, 'error');
++  }
++});
++
++document.getElementById('profileForm').addEventListener('submit', async (e) => {
++  e.preventDefault();
++  showAlert('profileAlert', '');
++  const displayName = document.getElementById('profDisplayName').value.trim();
++  const phoneRaw = document.getElementById('profPhone').value;
++  if(!displayName){
++    showAlert('profileAlert', 'Full name is required.', 'error');
++    return;
++  }
++  const phoneCheck = EngineerLogic.validatePhoneInput(phoneRaw);
++  if(!phoneCheck.ok){
++    showAlert('profileAlert', phoneCheck.error, 'error');
++    return;
++  }
++  try{
++    const updated = await api('/api/engineer/profile', {
++      method: 'PATCH',
++      body: JSON.stringify({ displayName, phone: phoneCheck.value })
++    });
++    overviewData.profile = updated;
++    const tok = getTokenObj();
++    if(tok) saveTokenObj(tok.token, updated);
++    await loadDashboard();
++    showAlert('profileAlert', currentLang === 'fa' ? 'پروفایل با موفقیت ذخیره شد.' : 'Profile saved successfully.', 'success');
++  }catch(err){
++    showAlert('profileAlert', err.message, 'error');
++  }
++});
++
++document.getElementById('passwordForm').addEventListener('submit', async (e) => {
++  e.preventDefault();
++  showAlert('passwordAlert', '');
++  const cur = document.getElementById('curPassword').value;
++  const nw = document.getElementById('newPassword').value;
++  const conf = document.getElementById('confirmPassword').value;
++  const check = EngineerLogic.validatePasswordInput(cur, nw, conf);
++  if(!check.ok){
++    showAlert('passwordAlert', check.error, 'error');
++    return;
++  }
++  try{
++    await api('/api/engineer/profile/password', {
++      method: 'POST',
++      body: JSON.stringify({ currentPassword: cur, newPassword: nw })
++    });
++    document.getElementById('curPassword').value = '';
++    document.getElementById('newPassword').value = '';
++    document.getElementById('confirmPassword').value = '';
++    showAlert('passwordAlert', currentLang === 'fa' ? 'رمز عبور با موفقیت تغییر کرد.' : 'Password changed successfully.', 'success');
++  }catch(err){
++    showAlert('passwordAlert', err.message, 'error');
++  }
++});
++
++/* ===== Auth Gate & Init ===== */
++function showGate(){
++  document.getElementById('workspaceContent').classList.add('hidden');
++  document.getElementById('loginGate').classList.remove('hidden');
++  document.getElementById('sessionPill').classList.add('hidden');
++  document.getElementById('workspaceNav').classList.add('hidden');
++  document.getElementById('bellBtn').classList.add('hidden');
++  document.getElementById('userMenuBtn').classList.add('hidden');
++}
++
++function showWorkspace(){
++  document.getElementById('loginGate').classList.add('hidden');
++  document.getElementById('workspaceContent').classList.remove('hidden');
++  document.getElementById('sessionPill').classList.remove('hidden');
++  document.getElementById('workspaceNav').classList.remove('hidden');
++  document.getElementById('bellBtn').classList.remove('hidden');
++  document.getElementById('userMenuBtn').classList.remove('hidden');
++}
++
++document.getElementById('loginForm').addEventListener('submit', async (e) => {
++  e.preventDefault();
++  showAlert('loginErr', '');
++  const username = document.getElementById('loginUsername').value.trim();
++  const password = document.getElementById('loginPassword').value;
++  try{
++    const res = await fetch(apiBase() + '/api/auth/login', {
++      method: 'POST',
++      headers: { 'Content-Type': 'application/json' },
++      body: JSON.stringify({ username, password })
++    });
++    const data = await res.json().catch(() => ({}));
++    if(!res.ok) throw new Error(data.error || data.detail || 'Login failed');
++    saveTokenObj(data.token, data.user);
++    document.getElementById('loginPassword').value = '';
++    await loadDashboard();
++  }catch(err){
++    showAlert('loginErr', err.message, 'error');
++  }
++});
++
++async function loadDashboard(){
++  if(!getTokenObj()){
++    showGate();
++    return;
++  }
++  try{
++    const [ov, notes] = await Promise.all([
++      api('/api/engineer/overview'),
++      api('/api/engineer/notes')
++    ]);
++    overviewData = ov;
++    allNotes = Array.isArray(notes) ? notes : [];
++    showWorkspace();
++    renderColorPickers();
++    renderTopbarProfile();
++    renderOverview();
++    renderProfileForm();
++    renderNotes();
++  }catch(err){
++    toast(err.message);
++  }
++}
++
++applyI18n();
++renderColorPickers();
++loadDashboard();
++</script>
++</body>
++</html>
+diff --git a/public/dashboard/engineer-logic.js b/public/dashboard/engineer-logic.js
+new file mode 100644
+index 0000000..2d9e96f
+--- /dev/null
++++ b/public/dashboard/engineer-logic.js
+@@ -0,0 +1,99 @@
++(function (root, factory) {
++  if (typeof module === 'object' && module.exports) {
++    module.exports = factory();
++  } else {
++    root.EngineerLogic = factory();
++  }
++})(typeof self !== 'undefined' ? self : this, function () {
++  const PRESENCE_META = {
++    online:  { labelEn: 'Online',  labelFa: 'آنلاین',   dot: '#16a34a', bg: '#dcfce7', text: '#15803d' },
++    idle:    { labelEn: 'Idle',    labelFa: 'آماده',    dot: '#22c55e', bg: '#ecfdf5', text: '#166534' },
++    busy:    { labelEn: 'Busy',    labelFa: 'مشغول',    dot: '#ef4444', bg: '#fee2e2', text: '#b91c1c' },
++    away:    { labelEn: 'Away',    labelFa: 'دور از میز', dot: '#f59e0b', bg: '#fef3c7', text: '#b45309' },
++    offline: { labelEn: 'Offline', labelFa: 'آفلاین',  dot: '#94a3b8', bg: '#f1f5f9', text: '#475569' },
++  };
++
++  const NOTE_COLORS = {
++    indigo:  { nameEn: 'Indigo',  nameFa: 'نیلی',    accent: '#4f46e5', bg: '#eef2ff', border: '#c7d2fe', text: '#3730a3' },
++    teal:    { nameEn: 'Teal',    nameFa: 'فیروزه‌ای', accent: '#0d9488', bg: '#f0fdfa', border: '#99f6e4', text: '#115e59' },
++    amber:   { nameEn: 'Amber',   nameFa: 'کهربایی', accent: '#d97706', bg: '#fffbeb', border: '#fde68a', text: '#92400e' },
++    rose:    { nameEn: 'Rose',    nameFa: 'سرخ',     accent: '#e11d48', bg: '#fff1f2', border: '#fecdd3', text: '#9f1239' },
++    emerald: { nameEn: 'Emerald', nameFa: 'زمردی',   accent: '#059669', bg: '#ecfdf5', border: '#a7f3d0', text: '#065f46' },
++    slate:   { nameEn: 'Slate',   nameFa: 'خاکستری', accent: '#475569', bg: '#f8fafc', border: '#cbd5e1', text: '#334155' },
++  };
++
++  function getPresenceMeta(status) {
++    return PRESENCE_META[status] || PRESENCE_META.idle;
++  }
++
++  function getNoteColorMeta(color) {
++    return NOTE_COLORS[color] || NOTE_COLORS.indigo;
++  }
++
++  function filterNotes(notes, opts) {
++    const list = Array.isArray(notes) ? notes : [];
++    const status = (opts && opts.status) || 'all';
++    const color = (opts && opts.color) || '';
++    const query = String((opts && opts.query) || '').trim().toLowerCase();
++
++    return list.filter(function (item) {
++      if (status === 'pending' && item.isCompleted) return false;
++      if (status === 'completed' && !item.isCompleted) return false;
++      if (color && item.color !== color) return false;
++      if (query) {
++        const hay = (String(item.title || '') + ' ' + String(item.content || '')).toLowerCase();
++        if (!hay.includes(query)) return false;
++      }
++      return true;
++    });
++  }
++
++  function computeNoteStats(notes) {
++    const list = Array.isArray(notes) ? notes : [];
++    let completed = 0;
++    for (let i = 0; i < list.length; i++) {
++      if (list[i] && list[i].isCompleted) completed++;
++    }
++    return {
++      total: list.length,
++      completed: completed,
++      pending: Math.max(0, list.length - completed),
++    };
++  }
++
++  function validatePasswordInput(currentPassword, newPassword, confirmPassword) {
++    if (!currentPassword) {
++      return { ok: false, error: 'Current password is required.' };
++    }
++    if (!newPassword || newPassword.length < 8) {
++      return { ok: false, error: 'New password must be at least 8 characters.' };
++    }
++    if (newPassword !== confirmPassword) {
++      return { ok: false, error: 'New password and confirmation do not match.' };
++    }
++    if (newPassword === currentPassword) {
++      return { ok: false, error: 'New password must be different from current password.' };
++    }
++    return { ok: true, error: '' };
++  }
++
++  function validatePhoneInput(phone) {
++    const cleaned = String(phone || '').trim();
++    if (!cleaned) return { ok: true, value: '' };
++    if (!/^[0-9+\-\s()]{5,30}$/.test(cleaned)) {
++      return { ok: false, error: 'Phone number must be 5–30 valid characters (digits, +, -, spaces, parentheses).' };
++    }
++    return { ok: true, value: cleaned };
++  }
++
++  return {
++    PRESENCE_META: PRESENCE_META,
++    NOTE_COLORS: NOTE_COLORS,
++    getPresenceMeta: getPresenceMeta,
++    getNoteColorMeta: getNoteColorMeta,
++    filterNotes: filterNotes,
++    computeNoteStats: computeNoteStats,
++    validatePasswordInput: validatePasswordInput,
++    validatePhoneInput: validatePhoneInput,
++  };
++});
+diff --git a/public/dashboard/index.html b/public/dashboard/index.html
+index 81113d6..8a8e626 100644
+--- a/public/dashboard/index.html
++++ b/public/dashboard/index.html
+@@ -316,6 +316,11 @@ html,body{background:var(--hub-bg)!important;}
+         <span class="nav-label"><b data-i18n="navRoster">Shift Roster</b><small data-i18n="navRosterSub">Plan agent shifts</small></span>
+       </button>
+ 
++      <a class="nav-item" href="engineer-dashboard.html" style="text-decoration:none;">
++        <span class="nav-icon">👨‍💻</span>
++        <span class="nav-label"><b data-i18n="navEngineer">Engineer Dashboard</b><small data-i18n="navEngineerSub">Profile, team &amp; notes</small></span>
++      </a>
++
+       <div class="nav-group-label" data-i18n="navGroupReports">Reports</div>
+ 
+       <button class="nav-item" data-tab="sdcm">
+@@ -532,7 +537,7 @@ const SHELL_I18N = {
+     brandSub:"Analytics & Reporting Center", navOverview:"Overview", navOverviewSub:"Summary & guide",
+     navGroupWorkforce:"Workforce", navGroupReports:"Reports", navSdcm:"SDCM Registration", navSdcmSub:"Inbound / outbound calls",
+     navAicc:"AICC Performance", navAiccSub:"Answer & occupancy rate", navSla:"SLA Incident", navSlaSub:"Incident & OOSLA distribution",
+-    navGroupTeam:"Team", navRoster:"Shift Roster", navRosterSub:"Plan agent shifts",
++    navGroupTeam:"Team", navRoster:"Shift Roster", navRosterSub:"Plan agent shifts", navEngineer:"Engineer Dashboard", navEngineerSub:"Profile, team & notes",
+     leadBtnLocked:"Leadership", leadBtnUnlocked:"Leadership (unlocked)",
+     heroEyebrow:"Service Desk Reporting Platform",
+     heroTitle:"Three independent reports, one control center — synced automatically from your own folders",
+@@ -775,7 +780,7 @@ const REPORT_META = {
+ 
+ function isLeadUnlocked(){
+   const t = sdwGetTokenObj();
+-  return !!t && ['admin','leadership','supervisor'].includes(t.role);
++  return !!t && ['admin','team_leader','supervisor'].includes(t.role);
+ }
+ document.getElementById('manageBtn').addEventListener('click', openLeadDrawer);
+ document.getElementById('leadCloseBtn').addEventListener('click', closeLeadDrawer);
+diff --git a/sql/007_engineer_dashboard.sql b/sql/007_engineer_dashboard.sql
+new file mode 100644
+index 0000000..a1665f3
+--- /dev/null
++++ b/sql/007_engineer_dashboard.sql
+@@ -0,0 +1,63 @@
++-- 007_engineer_dashboard.sql
++-- Adds Engineer profile fields (phone, job_title, avatar_url, presence_status, presence_updated_at)
++-- to users, creates engineer_notes table for per-user colored To-Do/Notes,
++-- and seeds the engineer.view permission across roles.
++
++BEGIN;
++
++ALTER TABLE users
++    ADD COLUMN IF NOT EXISTS phone VARCHAR(30),
++    ADD COLUMN IF NOT EXISTS job_title VARCHAR(120),
++    ADD COLUMN IF NOT EXISTS avatar_url TEXT,
++    ADD COLUMN IF NOT EXISTS presence_status VARCHAR(20) NOT NULL DEFAULT 'idle',
++    ADD COLUMN IF NOT EXISTS presence_updated_at TIMESTAMPTZ;
++
++DO $$
++BEGIN
++    IF NOT EXISTS (
++        SELECT 1 FROM pg_constraint WHERE conname = 'users_presence_status_check'
++    ) THEN
++        ALTER TABLE users
++            ADD CONSTRAINT users_presence_status_check
++            CHECK (presence_status IN ('online', 'idle', 'busy', 'away', 'offline'));
++    END IF;
++END $$;
++
++CREATE TABLE IF NOT EXISTS engineer_notes (
++    id           SERIAL PRIMARY KEY,
++    user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
++    title        VARCHAR(200) NOT NULL,
++    content      TEXT,
++    color        VARCHAR(20) NOT NULL DEFAULT 'indigo'
++                   CHECK (color IN ('indigo', 'teal', 'amber', 'rose', 'emerald', 'slate')),
++    is_completed BOOLEAN NOT NULL DEFAULT FALSE,
++    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
++    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
++);
++
++CREATE INDEX IF NOT EXISTS idx_engineer_notes_user_id
++    ON engineer_notes(user_id);
++
++INSERT INTO permissions (permission_key, name, description, category, is_active)
++VALUES (
++    'engineer.view',
++    'View Engineer Dashboard',
++    'Access personal Engineer Dashboard, profile, presence, and notes',
++    'Dashboard',
++    TRUE
++)
++ON CONFLICT (permission_key) DO UPDATE
++SET
++    name = EXCLUDED.name,
++    description = EXCLUDED.description,
++    category = EXCLUDED.category,
++    is_active = EXCLUDED.is_active;
++
++INSERT INTO role_permissions (role, permission_id, allowed)
++SELECT r.role, p.id, TRUE
++FROM (VALUES ('admin'), ('team_leader'), ('supervisor'), ('agent')) AS r(role)
++CROSS JOIN permissions p
++WHERE p.permission_key = 'engineer.view'
++ON CONFLICT (role, permission_id) DO NOTHING;
++
++COMMIT;
+diff --git a/sql/schema.sql b/sql/schema.sql
+index 3576476..fab2262 100644
+--- a/sql/schema.sql
++++ b/sql/schema.sql
+@@ -14,6 +14,12 @@ CREATE TABLE users (
+   ad_username   VARCHAR(120) UNIQUE,
+   role          VARCHAR(20) NOT NULL DEFAULT 'agent'
+                   CHECK (role IN ('admin','team_leader','supervisor','agent')),
++  phone         VARCHAR(30),
++  job_title     VARCHAR(120),
++  avatar_url    TEXT,
++  presence_status VARCHAR(20) NOT NULL DEFAULT 'idle'
++                  CHECK (presence_status IN ('online','idle','busy','away','offline')),
++  presence_updated_at TIMESTAMPTZ,
+   is_active     BOOLEAN NOT NULL DEFAULT TRUE,
+   created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+ );
+@@ -171,7 +177,10 @@ VALUES
+    'Publish the current roster draft.', 'roster', TRUE),
+ 
+   (29, 'roster.history.view', 'View Roster History',
+-   'View previously published roster versions and changes.', 'roster', TRUE);
++   'View previously published roster versions and changes.', 'roster', TRUE),
++
++  (30, 'engineer.view', 'View Engineer Dashboard',
++   'Access personal Engineer Dashboard, profile, presence, and notes', 'Dashboard', TRUE);
+ 
+ -- Keep the sequence aligned with the explicit permission IDs above.
+ SELECT setval(
+@@ -214,7 +223,8 @@ WHERE permission_key IN (
+   'roster.draft.view',
+   'roster.draft.edit',
+   'roster.publish',
+-  'roster.history.view'
++  'roster.history.view',
++  'engineer.view'
+ );
+ 
+ -- Supervisor: 12 permissions.
+@@ -233,7 +243,8 @@ WHERE permission_key IN (
+   'roster.draft.view',
+   'roster.draft.edit',
+   'roster.publish',
+-  'roster.history.view'
++  'roster.history.view',
++  'engineer.view'
+ );
+ 
+ -- Agent: published roster/report/dashboard access only.
+@@ -243,7 +254,8 @@ FROM permissions
+ WHERE permission_key IN (
+   'dashboard.view',
+   'roster.view',
+-  'reports.view'
++  'reports.view',
++  'engineer.view'
+ );
+ 
+ 
+@@ -384,4 +396,20 @@ VALUES
+ -- Password is set by scripts/create_admin.js.
+ -- Never store a plain-text default password in this schema.
+ 
++-- ---------- Engineer personal notes & to-do ----------
++CREATE TABLE engineer_notes (
++  id           SERIAL PRIMARY KEY,
++  user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
++  title        VARCHAR(200) NOT NULL,
++  content      TEXT,
++  color        VARCHAR(20) NOT NULL DEFAULT 'indigo'
++                 CHECK (color IN ('indigo','teal','amber','rose','emerald','slate')),
++  is_completed BOOLEAN NOT NULL DEFAULT FALSE,
++  created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
++  updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
++);
++
++CREATE INDEX idx_engineer_notes_user_id
++  ON engineer_notes(user_id);
++
+ COMMIT;

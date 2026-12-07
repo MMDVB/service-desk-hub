@@ -1,0 +1,12 @@
+services:
+  app:
+    build:
+      context: .
+    image: service-desk-hub:local
+    container_name: service-desk-hub
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    volumes:
+      - ./storage/oncall:/app/storage/oncall
